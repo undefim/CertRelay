@@ -71,6 +71,7 @@ function parseFileName(disposition: string | null): string | null {
 }
 
 export const api = {
+  stream: (endpoint: string, signal: AbortSignal) => requestRaw(endpoint, { signal, headers: { Accept: "text/event-stream" } }),
   get: <T>(endpoint: string) => request<T>(endpoint),
   post: <T>(endpoint: string, body?: unknown) => request<T>(endpoint, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
   patch: <T>(endpoint: string, body: unknown) => request<T>(endpoint, { method: 'PATCH', body: JSON.stringify(body) }),

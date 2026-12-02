@@ -40,7 +40,7 @@ from ..schemas import (
     TelegramSettings,
     WebDavSettings,
 )
-from ..security import hash_secret, new_node_token, require_admin
+from ..security import admin_session_current, hash_secret, new_node_token, require_admin
 from ..serializers import public_assignment, public_dns_channel, public_domain, public_node
 from ..telegram import send_telegram_message
 from ..timeutil import iso_now
@@ -76,9 +76,15 @@ async def overview(request: Request, db: Database = Depends(get_db), event_hub: 
 
 
 @router.get("/events/stream")
-async def event_stream(event_hub: EventHub = Depends(get_event_hub)) -> StreamingResponse:
+async def event_stream(
+    event_hub: EventHub = Depends(get_event_hub),
+    db: Database = Depends(get_db),
+    admin: dict[str, Any] = Depends(require_admin),
+) -> StreamingResponse:
     async def generator():
         async for event in event_hub.stream():
+            if not admin_session_current(db, admin):
+                break
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             await asyncio.sleep(0)
 

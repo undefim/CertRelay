@@ -8,7 +8,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any
 
-from fastapi import Header, HTTPException, Query, Request, status
+from fastapi import Header, HTTPException, Request, status
 
 from .config import AppConfig
 if TYPE_CHECKING:
@@ -126,10 +126,9 @@ def admin_session_current(db: Database, payload: dict[str, Any]) -> bool:
 async def require_admin(
     request: Request,
     authorization: str | None = Header(default=None),
-    token: str | None = Query(default=None),
 ) -> dict[str, Any]:
     config: AppConfig = request.app.state.config
-    raw_token = _extract_bearer(authorization) or token
+    raw_token = _extract_bearer(authorization)
     if raw_token:
         payload = verify_signed_token(config, raw_token, kind="admin")
         if payload is not None and admin_session_current(request.app.state.db, payload):

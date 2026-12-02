@@ -1,5 +1,5 @@
 import type { SystemEvent } from "../types/api";
-import { API_BASE_URL } from "./api";
+import { ApiClientError, api } from "./api";
 
 type EventCallback = (event: SystemEvent) => void;
 
@@ -32,43 +32,52 @@ class MockEventSource {
 }
 
 class RealEventSource {
-  private es: EventSource | null = null;
+  private controller = new AbortController();
   private callbacks: EventCallback[] = [];
-  private url: string;
   private retryTimeout: number | undefined;
-  private closed = false;
 
   constructor() {
-    this.url = `${API_BASE_URL}/admin/events/stream`;
-    this.connect();
+    void this.connect();
   }
 
-  private connect() {
-    if (this.closed) return;
-    const token = localStorage.getItem('auth_token');
-    if (!token) return;
-    // Using standard EventSource. In a real scenario, passing headers via native EventSource is tricky.
-    // We append token to query string for auth.
-    const urlWithToken = `${this.url}?token=${encodeURIComponent(token)}`;
-    
-    this.es = new EventSource(urlWithToken);
+  private async connect() {
+    const { signal } = this.controller;
+    if (signal.aborted || !localStorage.getItem('auth_token')) return;
 
-    this.es.onmessage = (e) => {
+    try {
+      const response = await api.stream('/admin/events/stream', signal);
+      if (!response.body) throw new Error('Event stream has no response body');
+
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = '';
       try {
-        const data = JSON.parse(e.data);
-        this.callbacks.forEach(cb => cb(data));
-      } catch (err) {
-        console.error("Failed to parse SSE message", err);
+        while (!signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += value;
+          for (let boundary = /\r?\n\r?\n/.exec(buffer); boundary; boundary = /\r?\n\r?\n/.exec(buffer)) {
+            const frame = buffer.slice(0, boundary.index);
+            buffer = buffer.slice(boundary.index + boundary[0].length);
+            const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:'))
+              .map(line => line.slice(5).replace(/^ /, '')).join('\n');
+            if (!data) continue;
+            try {
+              const event: SystemEvent = JSON.parse(data);
+              this.callbacks.forEach(callback => callback(event));
+            } catch (err) {
+              console.error('Failed to read SSE message', err);
+            }
+          }
+        }
+      } finally {
+        await reader.cancel();
       }
-    };
-
-    this.es.onerror = () => {
-      if (this.closed) return;
-      this.es?.close();
-      // Auto reconnect
-      clearTimeout(this.retryTimeout);
-      this.retryTimeout = setTimeout(() => this.connect(), 5000);
-    };
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) return;
+    }
+    if (!signal.aborted && localStorage.getItem('auth_token')) {
+      this.retryTimeout = window.setTimeout(() => void this.connect(), 5000);
+    }
   }
 
   onMessage(cb: EventCallback) {
@@ -76,10 +85,9 @@ class RealEventSource {
   }
 
   close() {
-    this.closed = true;
-    this.es?.close();
+    this.controller.abort();
     this.callbacks = [];
-    clearTimeout(this.retryTimeout);
+    window.clearTimeout(this.retryTimeout);
   }
 }
 
