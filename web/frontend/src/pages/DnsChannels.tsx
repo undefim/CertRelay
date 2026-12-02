@@ -273,7 +273,7 @@ export function DnsChannels() {
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <form onSubmit={form.handleSubmit(onSubmit)}>
             <DialogHeader>
-              <DialogTitle>{!needsCredentials ? t("dns.editTitle") : t("dns.addTitle")}</DialogTitle>
+              <DialogTitle>{form.getValues('id') ? t("dns.editTitle") : t("dns.addTitle")}</DialogTitle>
               <DialogDescription>{t("dns.description")}</DialogDescription>
             </DialogHeader>
             <div className="grid gap-4 py-4">
