@@ -404,7 +404,7 @@ process_domain() (
             local err_summary
             err_summary="$(tail -20 "${acme_log}" 2>/dev/null || echo '无法读取日志')"
             notify_domain_tg "🚨 [ERROR] 证书申请失败: ${domain}" \
-                "退出码: ${exit_code}\n日志摘要:\n${err_summary}"
+                "退出码: ${exit_code}"$'\n'"日志摘要:"$'\n'"${err_summary}"
             return 1
         fi
     }
