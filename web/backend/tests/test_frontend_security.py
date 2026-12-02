@@ -22,6 +22,7 @@ class FrontendSecurityTests(unittest.TestCase):
         (self.dist / "linked-key.pem").symlink_to(root / "private-key.pem")
         # main creates a default application on import; isolate all its paths.
         with patch.dict(os.environ, {
+            "SSL_SYNC_SECRET_KEY": "temporary-test-secret-with-32-characters",
             "SSL_SYNC_DATA_DIR": str(root / "data"),
             "SSL_SYNC_LOG_DIR": str(root / "logs"),
             "SSL_SYNC_DB_PATH": str(root / "data" / "test.db"),

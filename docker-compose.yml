@@ -8,7 +8,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      SSL_SYNC_SECRET_KEY: "${SSL_SYNC_SECRET_KEY:-change-me-before-production}"
+      SSL_SYNC_SECRET_KEY: "${SSL_SYNC_SECRET_KEY:?set SSL_SYNC_SECRET_KEY using openssl rand -hex 32}"
       SSL_SYNC_ADMIN_USERNAME: "${SSL_SYNC_ADMIN_USERNAME:-admin}"
       SSL_SYNC_ADMIN_PASSWORD: "${SSL_SYNC_ADMIN_PASSWORD:-admin}"
       SSL_SYNC_LOG_LEVEL: "${SSL_SYNC_LOG_LEVEL:-INFO}"

@@ -47,6 +47,10 @@ def load_config() -> AppConfig:
         if item.strip()
     ]
 
+    secret_key = os.getenv("SSL_SYNC_SECRET_KEY", "").strip()
+    if len(secret_key) < 32 or secret_key.lower().startswith(("change-me", "replace-me", "your-secret")):
+        raise ValueError("Set SSL_SYNC_SECRET_KEY to a random secret of at least 32 characters (openssl rand -hex 32).")
+
     return AppConfig(
         data_dir=data_dir,
         db_path=db_path,
@@ -54,7 +58,7 @@ def load_config() -> AppConfig:
         runtime_config_dir=runtime_config_dir,
         runtime_tmp_dir=runtime_tmp_dir,
         bundled_acme_home=bundled_acme_home,
-        secret_key=os.getenv("SSL_SYNC_SECRET_KEY", "change-me-before-production"),
+        secret_key=secret_key,
         admin_username=os.getenv("SSL_SYNC_ADMIN_USERNAME", "admin"),
         admin_password=os.getenv("SSL_SYNC_ADMIN_PASSWORD", "admin"),
         token_ttl_seconds=int(os.getenv("SSL_SYNC_TOKEN_TTL_SECONDS", "86400")),

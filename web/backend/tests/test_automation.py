@@ -251,3 +251,15 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await run_scheduler(self.app)
         self.assertEqual(self.db.query_one('SELECT status FROM jobs WHERE id = ?', (job['id'],))['status'], 'failed')
+
+
+class ConfigTests(unittest.TestCase):
+    def test_signing_key_must_be_configured(self):
+        from app.config import load_config
+
+        for value in ("", "change-me-before-production", "change-me-before-production-padded", "x" * 31):
+            with self.subTest(value=value), patch.dict("os.environ", {"SSL_SYNC_SECRET_KEY": value}):
+                with self.assertRaisesRegex(ValueError, "SSL_SYNC_SECRET_KEY"):
+                    load_config()
+        with patch.dict("os.environ", {"SSL_SYNC_SECRET_KEY": "f" * 64}):
+            self.assertEqual(load_config().secret_key, "f" * 64)
