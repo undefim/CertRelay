@@ -65,6 +65,17 @@ def test_login_limits_repeated_attempts(client):
     assert int(result.headers["Retry-After"]) > 0
 
 
+def test_login_rate_limit_does_not_lock_an_account_across_ips(client):
+    with TestClient(client.app, client=("192.0.2.10", 50000)) as first:
+        for _ in range(5):
+            response = first.post("/api/auth/login", json={"username": "admin", "password": "invalid"})
+            assert response.status_code == 401
+        assert first.post("/api/auth/login", json={"username": "admin", "password": "invalid"}).status_code == 429
+
+    with TestClient(client.app, client=("192.0.2.11", 50000)) as second:
+        assert login(second)["Authorization"].startswith("Bearer ")
+
+
 def test_domain_validation_and_provider_switch(client):
     headers = login(client)
     endpoint = "/api/admin/dns-channels"

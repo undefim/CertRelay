@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from ..config import AppConfig
 from ..db import Database, dumps, merged_auth_state
 from ..schemas import AccountUpdateRequest, AuthAccountResponse, AuthAccountUpdateResponse, AuthStatusResponse, BootstrapRequest, LoginRequest
-from ..security import create_admin_token, hash_password, hash_secret, require_admin, verify_password_hash
+from ..security import create_admin_token, hash_password, require_admin, verify_password_hash
 from ..timeutil import iso_now
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -18,25 +18,25 @@ LOGIN_WINDOW_SECONDS = 300
 LOGIN_ATTEMPT_LIMIT = 5
 
 
-def _reserve_login_attempt(db: Database, buckets: tuple[str, str]) -> None:
+def _reserve_login_attempt(db: Database, bucket: str) -> None:
     now = int(time.time())
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM login_attempts WHERE expires_at <= ?", (now,))
         blocked = conn.execute(
-            "SELECT MAX(expires_at) FROM login_attempts WHERE bucket IN (?, ?) AND attempts >= ?",
-            (*buckets, LOGIN_ATTEMPT_LIMIT),
-        ).fetchone()[0]
+            "SELECT expires_at FROM login_attempts WHERE bucket = ? AND attempts >= ?",
+            (bucket, LOGIN_ATTEMPT_LIMIT),
+        ).fetchone()
         if blocked is not None:
             raise HTTPException(
                 status_code=429,
                 detail={"error": "Too many login attempts. Try again in a few minutes."},
-                headers={"Retry-After": str(blocked - now)},
+                headers={"Retry-After": str(blocked[0] - now)},
             )
-        conn.executemany(
+        conn.execute(
             "INSERT INTO login_attempts VALUES (?, 1, ?) "
             "ON CONFLICT(bucket) DO UPDATE SET attempts = attempts + 1",
-            [(bucket, now + LOGIN_WINDOW_SECONDS) for bucket in buckets],
+            (bucket, now + LOGIN_WINDOW_SECONDS),
         )
 
 
@@ -185,11 +185,11 @@ def login(payload: LoginRequest, request: Request) -> dict[str, str]:
     stored_password_hash = str(auth_state.get("passwordHash") or "")
     username = payload.username.strip()
     address = request.client.host if request.client else "unknown"
-    buckets = (f"ip:{address}", f"user:{hash_secret(username.casefold())}")
-    _reserve_login_attempt(db, buckets)
+    bucket = f"ip:{address}"
+    _reserve_login_attempt(db, bucket)
     valid_username = secrets.compare_digest(username.encode("utf-8"), stored_username.encode("utf-8"))
     valid_password = verify_password_hash(stored_password_hash, payload.password)
     if not (valid_username and valid_password):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={"error": "Invalid credentials"})
-    db.execute("DELETE FROM login_attempts WHERE bucket IN (?, ?)", buckets)
+    db.execute("DELETE FROM login_attempts WHERE bucket = ?", (bucket,))
     return {"token": create_admin_token(config, auth_state)}

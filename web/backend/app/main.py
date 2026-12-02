@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import suppress
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,6 +33,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         config.log_dir,
         config.node_heartbeat_interval_seconds * config.node_offline_missed_heartbeats,
     )
+    if not os.getenv("FORWARDED_ALLOW_IPS", "").strip():
+        logger.warning(
+            "FORWARDED_ALLOW_IPS is unset. If a reverse proxy is in use, configure its trusted peer IPs "
+            "so clients behind it have separate login rate limits."
+        )
     scheduler = asyncio.create_task(run_scheduler(app))
     try:
         yield
