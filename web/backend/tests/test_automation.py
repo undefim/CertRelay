@@ -81,6 +81,29 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.query_one('SELECT status FROM jobs')['status'], 'failed')
         self.assertEqual(self.db.query_all('SELECT * FROM node_commands'), [])
 
+    async def test_concurrent_issue_requests_get_conflict(self):
+        from fastapi import HTTPException
+        from app.routers.admin import run_domain_action
+
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def delayed_issue(*args, **kwargs):
+            entered.set()
+            await finish.wait()
+            return self.bundle
+
+        request = SimpleNamespace(app=self.app)
+        with patch("app.routers.admin.run_domain_script", side_effect=delayed_issue):
+            first = asyncio.create_task(run_domain_action("d", "issue", request, self.db, self.hub))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                with self.assertRaises(HTTPException) as error:
+                    await run_domain_action("d", "issue", request, self.db, self.hub)
+                self.assertEqual(error.exception.status_code, 409)
+            finally:
+                finish.set()
+                await first
+
     async def test_manual_operation_blocks_automatic_renewal(self):
         create_job(self.db, self.hub, 'issue', 'bulk')
         with patch('app.scheduler.run_domain_script', new_callable=AsyncMock) as run:
@@ -246,7 +269,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.query_one('SELECT * FROM jobs WHERE id = ?', (job['id'],)), before)
 
     async def test_watchdog_runs_while_renewal_is_busy(self):
-        self.app.state.config = SimpleNamespace(db_path=self.db.path)
+        self.app.state.config = SimpleNamespace(db_path=self.db.path, event_retention_days=14, job_retention_days=30)
         job, command = self.queue_command()
         renewal_started = asyncio.Event()
         real_sleep = asyncio.sleep

@@ -7,7 +7,7 @@ import logging
 from datetime import timedelta
 
 from .db import Database, merged_settings
-from .jobs import append_log, create_job, finish_job, recover_stale_jobs
+from .jobs import AcmeBusyError, JobDomainMissingError, append_log, create_job, finish_job, recover_stale_jobs
 from .live_ops import cleanup_bundle, mark_domain_error, run_domain_script, update_domain_state
 from .timeutil import iso_now, parse_iso, to_iso, utc_now
 
@@ -24,14 +24,17 @@ async def reconcile(app) -> None:
         expiry = parse_iso(row.get("expires_at"))
         if expiry and expiry > utc_now() + timedelta(days=renew_days) and row.get("cert_sha256"):
             continue
-        # ACME's account/config files are shared with manual and bulk operations.
-        if db.query_one("SELECT id FROM jobs WHERE status = 'running' AND type IN ('issue', 'renew', 'sync', 'test_dns') LIMIT 1"):
-            break
         recent = db.query_one("SELECT started_at FROM jobs WHERE target_id = ? AND type IN ('issue', 'renew') ORDER BY created_at DESC LIMIT 1", (row["id"],))
         last_attempt = parse_iso(recent["started_at"]) if recent else None
         if last_attempt and last_attempt > utc_now() - timedelta(hours=1):
             continue
-        job = create_job(db, hub, "renew", row["id"], row["domain"], "[INFO] Automatic certificate renewal\n")
+        try:
+            job = create_job(db, hub, "renew", row["id"], row["domain"],
+                             "[INFO] Automatic certificate renewal\n", required_domains=[row["id"]])
+        except AcmeBusyError:
+            break
+        except JobDomainMissingError:
+            continue
         bundle = None
         try:
             # The configured expiry threshold, rather than acme.sh's own schedule,

@@ -14,7 +14,7 @@ from ..config import AppConfig
 from ..db import Database, dumps, loads_object, merged_settings
 from ..deps import get_db, get_event_hub
 from ..events import EventHub
-from ..jobs import append_log, create_job, finish_job, get_job, job_from_row
+from ..jobs import AcmeBusyError, JobDomainMissingError, append_log, create_job, finish_job, get_job, job_from_row
 from ..live_ops import (
     cleanup_bundle,
     extract_domain_bundle,
@@ -162,8 +162,7 @@ async def run_domain_action(
     row = db.query_one("SELECT * FROM domains WHERE id = ?", (domain_id,))
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "Domain not found"})
-    _ensure_acme_idle(db)
-    job = create_job(db, event_hub, action, domain_id, row["domain"])
+    job = _create_acme_job(db, event_hub, action, domain_id, row["domain"], required_domains=[domain_id])
     append_log(db, job["id"], f"[INFO] Requested {action} for {row['domain']}")
     bundle = None
     try:
@@ -222,8 +221,7 @@ async def run_bulk_domain_action(
         if len(domain_names) > 3
         else ", ".join(domain_names)
     )
-    _ensure_acme_idle(db)
-    job = create_job(db, event_hub, payload.action, "bulk", target_name)
+    job = _create_acme_job(db, event_hub, payload.action, "bulk", target_name, required_domains=unique_ids)
     append_log(db, job["id"], f"[INFO] Requested bulk {payload.action} for {len(domain_names)} domains.")
     append_log(db, job["id"], f"[INFO] Domains: {', '.join(domain_names)}")
 
@@ -361,8 +359,7 @@ async def test_dns_channel(
     channel = db.query_one("SELECT * FROM dns_channels WHERE id = ?", (channel_id,))
     if channel is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "DNS channel not found"})
-    _ensure_acme_idle(db)
-    job = create_job(db, event_hub, "test_dns", channel_id, channel["name"])
+    job = _create_acme_job(db, event_hub, "test_dns", channel_id, channel["name"])
     try:
         append_log(db, job["id"], f"[INFO] Running live DNS challenge test for channel {channel['name']}")
         await test_dns_channel_live(
@@ -1096,6 +1093,12 @@ def _node_detail(db: Database, event_hub: EventHub, node_id: str, config: AppCon
     return node
 
 
-def _ensure_acme_idle(db: Database) -> None:
-    if db.query_one("SELECT id FROM jobs WHERE status = 'running' AND type IN ('issue', 'renew', 'sync', 'test_dns') LIMIT 1"):
-        raise HTTPException(status_code=409, detail={"error": "A certificate operation is already running. Please wait for it to finish."})
+def _create_acme_job(
+    db: Database, hub: EventHub, kind: str, target_id: str, target_name: str, *, required_domains: list[str] | None = None,
+) -> dict[str, Any]:
+    try:
+        return create_job(db, hub, kind, target_id, target_name, required_domains=required_domains or ())
+    except AcmeBusyError as exc:
+        raise HTTPException(status_code=409, detail={"error": "A certificate operation is already running. Please wait for it to finish."}) from exc
+    except JobDomainMissingError as exc:
+        raise HTTPException(status_code=404, detail={"error": f"Domain not found: {exc}"}) from exc
