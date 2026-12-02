@@ -184,9 +184,7 @@ def login(payload: LoginRequest, request: Request) -> dict[str, str]:
     stored_username = str(auth_state.get("username") or "")
     stored_password_hash = str(auth_state.get("passwordHash") or "")
     username = payload.username.strip()
-    from .node import _observed_client_ip
-
-    address = _observed_client_ip(request) or (request.client.host if request.client else "unknown")
+    address = request.client.host if request.client else "unknown"
     buckets = (f"ip:{address}", f"user:{hash_secret(username.casefold())}")
     _reserve_login_attempt(db, buckets)
     valid_username = secrets.compare_digest(username.encode("utf-8"), stored_username.encode("utf-8"))

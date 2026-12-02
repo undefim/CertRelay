@@ -345,22 +345,7 @@ def _normalize_ip(value: str | None) -> str:
 
 
 def _observed_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("forwarded", "")
-    if forwarded:
-        for part in forwarded.split(",", 1)[0].split(";"):
-            key, separator, value = part.strip().partition("=")
-            if separator and key.lower() == "for":
-                normalized = _normalize_ip(value)
-                if normalized:
-                    return normalized
-
-    for header_name in ("x-forwarded-for", "x-real-ip"):
-        raw_value = request.headers.get(header_name, "")
-        if raw_value:
-            normalized = _normalize_ip(raw_value.split(",", 1)[0])
-            if normalized:
-                return normalized
-
+    # Uvicorn resolves forwarding headers only for configured proxy peers.
     return _normalize_ip(request.client.host if request.client else "")
 
 

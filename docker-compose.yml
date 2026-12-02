@@ -15,6 +15,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-}"
       SSL_SYNC_SECRET_KEY: "${SSL_SYNC_SECRET_KEY:?set SSL_SYNC_SECRET_KEY using openssl rand -hex 32}"
       SSL_SYNC_ADMIN_USERNAME: "${SSL_SYNC_ADMIN_USERNAME:-admin}"
       SSL_SYNC_ADMIN_PASSWORD: "${SSL_SYNC_ADMIN_PASSWORD:-admin}"
