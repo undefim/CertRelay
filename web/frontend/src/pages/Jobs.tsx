@@ -150,7 +150,7 @@ export function Jobs() {
   );
 }
 
-function JobLogSheet({ job, onClose }: { job: Job | null, onClose: () => void }) {
+function JobLogSheet({ jobId, onClose }: { jobId: string | null, onClose: () => void }) {
   const logEndRef = useRef<HTMLDivElement>(null);
   const { t, jobTypeLabel, statusLabel } = useI18n();
 

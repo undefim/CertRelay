@@ -1,0 +1,159 @@
+import hashlib
+import importlib
+import io
+import subprocess
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agent_release import build_agent_bundle, latest_agent_version, sign_release
+from app.live_ops import _acme_files, cleanup_bundle, extract_domain_bundle
+from app.routers.node import _observed_client_ip, _render_agent_installer
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    paths = {
+        "DATA_DIR": tmp_path / "data",
+        "LOG_DIR": tmp_path / "logs",
+        "RUNTIME_CONFIG_DIR": tmp_path / "config",
+        "RUNTIME_TMP_DIR": tmp_path / "runtime",
+        "FRONTEND_DIST": tmp_path / "no-frontend",
+    }
+    for name, value in paths.items():
+        monkeypatch.setenv(f"SSL_SYNC_{name}", str(value))
+    monkeypatch.setenv("SSL_SYNC_SECRET_KEY", "test-key-for-issue-regressions-with-32-bytes")
+    monkeypatch.setenv("SSL_SYNC_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("SSL_SYNC_ADMIN_PASSWORD", "original-password")
+    app = importlib.import_module("app.main").create_app()
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def login(client, password="original-password"):
+    response = client.post("/api/auth/login", json={"username": "admin", "password": password})
+    assert response.status_code == 200
+    return {"Authorization": "Bearer " + response.json()["token"]}
+
+
+def test_account_change_preserves_current_session_only(client):
+    old = login(client)
+    body = {"username": "admin", "currentPassword": "incorrect", "newPassword": "changed-password"}
+    result = client.patch("/api/auth/account", headers=old, json=body)
+    assert result.status_code == 400
+    assert client.get("/api/auth/account", headers=old).status_code == 200
+
+    body["currentPassword"] = "original-password"
+    result = client.patch("/api/auth/account", headers=old, json=body)
+    assert result.status_code == 200
+    new = {"Authorization": "Bearer " + result.json()["token"]}
+    assert client.get("/api/auth/account", headers=old).status_code == 401
+    assert client.get("/api/auth/account", headers=new).status_code == 200
+    assert client.get("/api/admin/events/stream", params={"token": new["Authorization"][7:]}).status_code == 401
+
+
+def test_login_limits_repeated_attempts(client):
+    for _ in range(5):
+        result = client.post("/api/auth/login", json={"username": "admin", "password": "invalid"})
+        assert result.status_code == 401
+    result = client.post("/api/auth/login", json={"username": "another", "password": "invalid"})
+    assert result.status_code == 429
+    assert int(result.headers["Retry-After"]) > 0
+
+
+def test_domain_validation_and_provider_switch(client):
+    headers = login(client)
+    endpoint = "/api/admin/dns-channels"
+    channel = client.post(endpoint, headers=headers, json={
+        "name": "Test DNS", "provider": "dns_cf", "credentials": {"CF_Token": "example-value"},
+    }).json()
+    settings = {"domain": "Example.COM.", "dnsChannelId": channel["id"]}
+    assert client.post("/api/admin/domains", headers=headers, json=settings).json()["domain"] == "example.com"
+    settings["domain"] = "invalid..example.com"
+    assert client.post("/api/admin/domains", headers=headers, json=settings).status_code == 422
+
+    endpoint += "/" + channel["id"]
+    assert client.patch(endpoint, headers=headers, json={"provider": "dns_ali"}).status_code == 400
+    result = client.patch(endpoint, headers=headers, json={"provider": "dns_ali", "credentials": {"Ali_Key": "value"}})
+    assert result.status_code == 400
+    result = client.patch(endpoint, headers=headers, json={
+        "provider": "dns_ali", "credentials": {"Ali_Key": "value", "Ali_Secret": "value"},
+    })
+    assert result.status_code == 200
+    assert set(result.json()["credentials"]) == {"Ali_Key", "Ali_Secret"}
+    unsafe = client.patch(endpoint, headers=headers, json={"credentials": {"REQUESTED_DOMAIN": "reserved"}})
+    assert unsafe.status_code == 422
+
+
+def test_assignments_omit_webdav_credentials(client):
+    headers = login(client)
+    created = client.post("/api/admin/nodes", headers=headers, json={"name": "Test Node"})
+    assert created.status_code == 200
+    result = client.get("/api/node/v1/assignments", headers={"Authorization": "Bearer " + created.json()["token"]})
+    assert result.status_code == 200
+    assert set(result.json()) == {"nodeId", "assignments"}
+
+
+def test_observed_client_ip_uses_socket_peer():
+    request = SimpleNamespace(
+        client=SimpleNamespace(host="192.0.2.1"),
+        headers={"forwarded": "for=192.0.2.2", "x-forwarded-for": "192.0.2.3", "x-real-ip": "192.0.2.4"},
+    )
+    assert _observed_client_ip(request) == "192.0.2.1"
+
+
+def test_extract_bundle_reads_acme_files_without_mutating_config(tmp_path):
+    actual = tmp_path / "*.example.com_ecc"
+    actual.mkdir()
+    subdomain = tmp_path / "*.sub.example.com_ecc"
+    subdomain.mkdir()
+    config_file = actual / "*.example.com.conf"
+    config_file.write_text("existing config")
+    subprocess.run(
+        ["openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+         "-nodes", "-subj", "/CN=example.com", "-days", "2", "-keyout", str(actual / "*.example.com.key"),
+         "-out", str(actual / "fullchain.cer")],
+        check=True, capture_output=True,
+    )
+    config = SimpleNamespace(db_path=tmp_path / "db", runtime_tmp_dir=tmp_path)
+    settings = {"acme": {"acmeHome": str(tmp_path)}}
+    with _acme_files(config, writable=True), pytest.raises(BlockingIOError):
+        extract_domain_bundle(config, settings, "example.com")
+    bundle = extract_domain_bundle(config, settings, "example.com")
+    try:
+        assert bundle.sha256 == hashlib.sha256((actual / "fullchain.cer").read_bytes()).hexdigest()
+        assert bundle.key_file.stat().st_mode & 0o777 == 0o600
+        assert config_file.read_text() == "existing config"
+    finally:
+        cleanup_bundle(bundle)
+
+
+def test_agent_release_rejects_missing_and_modified_signatures(tmp_path):
+    private_key = tmp_path / "private.pem"
+    signing_dir = tmp_path / "published"
+    with pytest.raises(ValueError):
+        build_agent_bundle(signing_dir)
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)], check=True)
+    sign_release(private_key, signing_dir)
+    assert sorted(path.name for path in signing_dir.iterdir()) == ["manifest.sig", "public.pem"]
+    payload = build_agent_bundle(signing_dir)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        assert "manifest.sig" in archive.getnames()
+        assert latest_agent_version().encode() in archive.extractfile("manifest.json").read()
+    sig = signing_dir / "manifest.sig"
+    contents = bytearray(sig.read_bytes())
+    contents[0] ^= 1
+    sig.write_bytes(contents)
+    with pytest.raises(ValueError, match="signature"):
+        build_agent_bundle(signing_dir)
+
+
+def test_http_installer_refuses_before_host_modifications(tmp_path):
+    script = tmp_path / "installer.sh"
+    script.write_text(_render_agent_installer("http://192.0.2.10", "", "", "", ""))
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    result = subprocess.run(["bash", str(script), "--token", "test"], text=True, capture_output=True)
+    assert result.returncode == 1
+    assert "Master URL must use HTTPS" in result.stderr

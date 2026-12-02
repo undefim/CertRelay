@@ -171,7 +171,7 @@ export function NodeDetail() {
         <Card>
           <EmptyState
             title={t(notFound ? "nodeDetail.notFound" : "nodeDetail.loadFailed")}
-            description={notFound ? undefined : error?.message}
+            hint={notFound ? undefined : error?.message}
             action={notFound
               ? <Button variant="outline" render={<Link to="/nodes" />}><ArrowLeft /> {t("nav.nodes")}</Button>
               : <Button variant="outline" onClick={() => void refetch()}>{t("common.retry")}</Button>}
@@ -218,7 +218,7 @@ export function NodeDetail() {
     "sudo bash -c '",
     "  source /etc/default/cert-node",
     '  MASTER="${MASTER_URL%/}"',
-    '  curl -fsSL "${MASTER}/api/agent.sh" | bash -s -- \\',
+    '  curl --proto =https --proto-redir =https -fsSL "${MASTER}/api/agent.sh" | bash -s -- \\',
     '    --token "${NODE_TOKEN}" \\',
     '    --master-url "${MASTER}" \\',
     '    --cert-dir "${CERT_BASE_DIR:-/etc/nginx/ssl}" \\',
@@ -227,7 +227,7 @@ export function NodeDetail() {
   ].join("\n");
   const migrationCommand = migrationToken
     ? [
-        `curl -fsSL ${publicBaseUrl}/api/agent.sh | sudo bash -s -- \\`,
+        `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | sudo bash -s -- \\`,
         `  --token ${shellQuote(migrationToken)} \\`,
         `  --master-url ${shellQuote(publicBaseUrl)} \\`,
         `  --cert-dir ${shellQuote(node.certDir)}`,

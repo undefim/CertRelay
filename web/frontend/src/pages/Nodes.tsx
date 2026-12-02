@@ -146,11 +146,11 @@ export function Nodes() {
 
   const publicBaseUrl = resolvePublicBaseUrl();
   const installCommand = newNodeToken
-    ? `curl -fsSL ${publicBaseUrl}/api/agent.sh | bash -s -- --token ${shellQuote(newNodeToken)} --master-url ${shellQuote(publicBaseUrl)} --cert-dir ${shellQuote(newNodeCertDir)}`
+    ? `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | bash -s -- --token ${shellQuote(newNodeToken)} --master-url ${shellQuote(publicBaseUrl)} --cert-dir ${shellQuote(newNodeCertDir)}`
     : "";
   const displayInstallCommand = newNodeToken
     ? [
-        `curl -fsSL ${publicBaseUrl}/api/agent.sh | bash -s -- \\`,
+        `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | bash -s -- \\`,
         `  --token ${shellQuote(newNodeToken)} \\`,
         `  --master-url ${shellQuote(publicBaseUrl)} \\`,
         `  --cert-dir ${shellQuote(newNodeCertDir)}`,
