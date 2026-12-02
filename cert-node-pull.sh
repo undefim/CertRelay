@@ -361,15 +361,16 @@ commit_certificate() {
 }
 
 cleanup_run() {
-    local status=$?
+    trap - ERR
     if [[ ${LOCK_ACQUIRED} == 1 && ${RELOAD_SUCCEEDED} == 0 ]]; then
         local domain
         for domain in "${DOMAINS[@]}"; do
             restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
         done
     fi
-    [[ -z "${RUN_TMP}" ]] || rm -rf -- "${RUN_TMP}"
-    return "${status}"
+    if [[ -n "${RUN_TMP}" ]]; then
+        rm -rf -- "${RUN_TMP}" || log "ERROR" "无法清理暂存目录 ${RUN_TMP}"
+    fi
 }
 
 # ── 5. 处理单个域名 ───────────────────────────────────────────────────────────
