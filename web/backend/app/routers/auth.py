@@ -102,7 +102,7 @@ async def update_account(
     stored_password_hash = str(auth_state.get("passwordHash") or "")
     if not verify_password_hash(stored_password_hash, current_password):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": "Current password is incorrect"},
         )
 

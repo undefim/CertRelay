@@ -47,8 +47,7 @@ async function requestRaw(endpoint: string, options: RequestInit = {}): Promise<
     headers,
   });
 
-  if (response.status === 401) {
-    // Handle unauthorized globally
+  if (response.status === 401 && endpoint !== '/auth/login' && token && localStorage.getItem('auth_token') === token) {
     localStorage.removeItem('auth_token');
     window.dispatchEvent(new Event('unauthorized'));
   }
