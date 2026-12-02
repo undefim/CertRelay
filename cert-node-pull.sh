@@ -290,8 +290,9 @@ restore_certificate() {
     transaction="${cert_dir}/.deploy-pending"
     [[ -d "${transaction}" ]] || return 0
     for file in "${domain}.key" "${domain}.cer" cert.sha256; do
-        if [[ -f "${transaction}/old/${file}" ]]; then
-            cp -p -- "${transaction}/old/${file}" "${transaction}/restore" &&
+        if [[ -e "${transaction}/old/${file}" || -L "${transaction}/old/${file}" ]]; then
+            rm -f -- "${transaction}/restore" &&
+                ln -P -- "${transaction}/old/${file}" "${transaction}/restore" &&
                 mv -f -- "${transaction}/restore" "${cert_dir}/${file}" || return 1
         else
             rm -f -- "${cert_dir}/${file}" || return 1
@@ -307,8 +308,8 @@ stage_certificate() {
     if ! (
         mkdir "${stage}/old" || exit 1
         for file in "${domain}.key" "${domain}.cer" cert.sha256; do
-            if [[ -e "${cert_dir}/${file}" ]]; then
-                cp -p -- "${cert_dir}/${file}" "${stage}/old/${file}" || exit 1
+            if [[ -e "${cert_dir}/${file}" || -L "${cert_dir}/${file}" ]]; then
+                ln -P -- "${cert_dir}/${file}" "${stage}/old/${file}" || exit 1
             fi
         done
         install -m 600 "${tmp_dir}/privkey.pem" "${stage}/${domain}.key" &&
@@ -352,7 +353,7 @@ commit_certificate() {
 
 cleanup_run() {
     local status=$?
-    if [[ ${RELOAD_SUCCEEDED} == 0 ]]; then
+    if [[ ${LOCK_ACQUIRED} == 1 && ${RELOAD_SUCCEEDED} == 0 ]]; then
         local domain
         for domain in "${DOMAINS[@]}"; do
             restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
@@ -450,7 +451,14 @@ process_domain() {
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 main() {
     install -m 640 /dev/null "${LOG_FILE}" 2>/dev/null || true
-    install -d -m 700 "${TMP_BASE}"
+    install -d -m 700 "${CERT_BASE_DIR}" "${TMP_BASE}"
+    local lock_fd
+    exec {lock_fd}>"${CERT_BASE_DIR}/.cert-sync.lock"
+    if ! flock -n "${lock_fd}"; then
+        log "ERROR" "其他证书操作正在运行"
+        return 1
+    fi
+    LOCK_ACQUIRED=1
     RUN_TMP="$(mktemp -d "${TMP_BASE}/run.XXXXXX")"
 
     log "INFO" "======== [${NODE_NAME}] 开始证书拉取（共 ${#DOMAINS[@]} 个域名）========"
@@ -523,6 +531,7 @@ trap 'log "ERROR" "脚本意外退出 (line ${LINENO})"; \
       send_tg_msg "🚨 [FATAL] [${NODE_NAME}] cert-node-pull 意外退出" "行号: ${LINENO}"' ERR
 
 RUN_TMP=""
+LOCK_ACQUIRED=0
 RELOAD_SUCCEEDED=0
 trap cleanup_run EXIT
 trap 'exit 143' TERM

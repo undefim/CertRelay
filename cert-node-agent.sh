@@ -300,44 +300,65 @@ run_logged_cmd() {
     return "${status}"
 }
 
-delete_certificates_for_domains() {
-    local domains=("$@")
-    local changed=0
-    local domain
-    for domain in "${domains[@]}"; do
-        local cert_dir="${CERT_BASE_DIR}/${domain}"
-        local key_file="${cert_dir}/${domain}.key"
-        local chain_file="${cert_dir}/${domain}.cer"
-        local sha_file="${cert_dir}/cert.sha256"
-
-        if [[ -f "${key_file}" || -f "${chain_file}" || -f "${sha_file}" ]]; then
-            rm -f "${key_file}" "${chain_file}" "${sha_file}"
-            find "${cert_dir}" -maxdepth 1 -name "*.bak.*" -delete 2>/dev/null || true
-            rmdir "${cert_dir}" 2>/dev/null || true
-            changed=1
-            log "INFO" "已删除节点本地证书: ${domain}"
-        else
-            log "INFO" "节点本地不存在证书，跳过删除: ${domain}"
-        fi
+restore_deleted_certificates() {
+    local cert_dir="$1" pending item
+    pending="${cert_dir}/.delete-pending"
+    [[ -d "${pending}" ]] || return 0
+    for item in "${pending}/"*; do
+        [[ -e "${item}" || -L "${item}" ]] || continue
+        mv -f -- "${item}" "${cert_dir}/" || return 1
     done
-
-    if [[ "${changed}" -eq 0 ]]; then
-        return 0
-    fi
-
-    log "INFO" "执行服务校验: ${SERVICE_TEST_CMD}"
-    if ! run_logged_cmd "服务校验" "${SERVICE_TEST_CMD}"; then
-        log "ERROR" "删除证书后服务校验失败"
-        return 1
-    fi
-
-    log "INFO" "执行服务重载: ${SERVICE_RELOAD_CMD}"
-    if ! run_logged_cmd "服务重载" "${SERVICE_RELOAD_CMD}"; then
-        log "ERROR" "删除证书后服务重载失败"
-        return 1
-    fi
-    return 0
+    rmdir -- "${pending}"
 }
+
+delete_certificates_for_domains() (
+    local domains=("$@")
+    local changed=()
+    local domain cert_dir pending file
+    local reload_succeeded=0
+    trap '
+        if [[ ${reload_succeeded} == 0 ]]; then
+            for cert_dir in "${changed[@]}"; do
+                restore_deleted_certificates "${cert_dir}" || log "ERROR" "删除回滚失败: ${cert_dir}"
+            done
+        fi
+    ' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    install -d -m 700 "${CERT_BASE_DIR}" || return 1
+    local lock_fd
+    exec {lock_fd}>"${CERT_BASE_DIR}/.cert-sync.lock" || return 1
+    flock -n "${lock_fd}" || { log "ERROR" "其他证书操作正在运行"; return 1; }
+
+    for domain in "${domains[@]}"; do
+        cert_dir="${CERT_BASE_DIR}/${domain}"
+        pending="${cert_dir}/.delete-pending"
+        restore_deleted_certificates "${cert_dir}" || return 1
+        for file in "${cert_dir}/${domain}.key" "${cert_dir}/${domain}.cer" "${cert_dir}/cert.sha256"; do
+            [[ -e "${file}" || -L "${file}" ]] || continue
+            if [[ ! -d "${pending}" ]]; then
+                mkdir -m 700 -- "${pending}" || return 1
+                changed+=("${cert_dir}")
+            fi
+            mv -- "${file}" "${pending}/" || return 1
+        done
+    done
+    [[ ${#changed[@]} -gt 0 ]] || return 0
+
+    if ! run_logged_cmd "服务校验" "${SERVICE_TEST_CMD}" ||
+        ! run_logged_cmd "服务重载" "${SERVICE_RELOAD_CMD}"; then
+        log "ERROR" "删除证书后服务命令失败，正在恢复证书"
+        return 1
+    fi
+
+    reload_succeeded=1
+    for cert_dir in "${changed[@]}"; do
+        rm -rf -- "${cert_dir}/.delete-pending" || return 1
+        find "${cert_dir}" -maxdepth 1 -type f \( -name 'privkey.pem.bak.*' -o -name 'fullchain.pem.bak.*' \) -delete || return 1
+        rmdir -- "${cert_dir}" 2>/dev/null || true
+        log "INFO" "已删除节点本地证书: ${cert_dir##*/}"
+    done
+)
 
 build_report_for_domain_ids() {
     local domain_ids_csv="$1"
