@@ -18,7 +18,7 @@
 - Master 端批量操作自动合并 Telegram 汇总消息
 - Node 注册、分配域名、批量下发、批量删除节点本地证书
 - Node API 模式轮询命令队列，并回传执行结果给 Master
-- Node 证书拉取支持 WebDAV 优先、Master API 自动回退
+- 受管节点通过 Master API 拉取已分配的证书，独立脚本模式支持 WebDAV
 - 设置导出备份、上传备份恢复
 - 设置页修改管理员账号密码
 - 中英文界面切换
@@ -49,7 +49,8 @@ flowchart LR
     ACME --> DAV
     AGENT --> API
     AGENT --> PULL
-    PULL --> DAV
+    PULL --> API
+    PULL -. 独立模式 .-> DAV
     PULL --> NGINX
 ```
 
@@ -77,13 +78,13 @@ cd ssl-sync
 cp .env.example .env
 ```
 
-编辑 `.env`，至少修改：
+运行 `openssl rand -hex 32`，将输出填入 `.env` 的 `SSL_SYNC_SECRET_KEY`。首次部署需要为容器用户准备持久化目录。
 
-```env
-SSL_SYNC_SECRET_KEY=change-me-before-production
-SSL_SYNC_ADMIN_USERNAME=admin
-SSL_SYNC_ADMIN_PASSWORD=change-this
+```bash
+sudo install -d -o 10001 -g 10001 -m 0750 data logs config acme
 ```
+
+从旧版升级时，先把原 `~/.acme.sh` 的内容复制到 `./acme`，保留已有的 `data`、`logs` 和 `config`，并将这些部署目录的所有权交给 UID 和 GID 10001。也可用 `SSL_SYNC_ACME_HOST_DIR` 指定专用 ACME 数据目录。容器中的默认 ACME Home 会迁移到 `/var/lib/ssl-sync-acme`。
 
 ### 2. 启动
 
@@ -91,11 +92,15 @@ SSL_SYNC_ADMIN_PASSWORD=change-this
 docker compose up -d --build
 ```
 
-默认访问地址：
+Compose 只在宿主机的 `127.0.0.1:8080` 发布 HTTP。对外部署时，可使用宿主机上的 Caddy 终止 TLS。
 
-```text
-http://<master-ip>:8080
+```caddyfile
+ssl.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
 ```
+
+将系统设置中的 Master 对外地址填为 `https://ssl.example.com`。需要记录代理后的来源 IP 时，在 `.env` 的 `FORWARDED_ALLOW_IPS` 填写容器实际看到的可信代理 IP 或网段。
 
 ### 3. 首次进入 Web 后建议顺序
 
@@ -121,7 +126,7 @@ http://<master-ip>:8080
 在 Web 后台“节点管理”里点击“添加节点”后，会生成一条可直接在 Node 机器执行的命令，例如：
 
 ```bash
-curl -fsSL https://ssl.example.com/api/agent.sh | bash -s -- \
+curl --proto =https --proto-redir =https -fsSL https://ssl.example.com/api/agent.sh | bash -s -- \
   --token 'node_xxx' \
   --master-url 'https://ssl.example.com' \
   --cert-dir '/etc/nginx/ssl'
@@ -133,12 +138,29 @@ curl -fsSL https://ssl.example.com/api/agent.sh | bash -s -- \
 - 写入 `/etc/default/cert-node`
 - 安装并启用 `cert-puller.service` / `cert-puller.timer`
 
+旧版受管节点需通过 HTTPS 手动更新一次。更新后节点只从 Master API 获取证书。请轮换曾向节点下发的 WebDAV 读写凭据。仅在本地测试时可为安装脚本显式传入 `--allow-insecure`。
+
+修改 `/etc/default/cert-node` 中的证书、日志或临时目录后，执行 `sudo /usr/local/bin/cert-node-agent.sh --configure-service` 和 `sudo systemctl daemon-reload`，让服务允许写入新目录。
+
 安装后可在 Node 上检查：
 
 ```bash
 systemctl start cert-puller.service
 journalctl -u cert-puller -f
 ```
+
+### 签名升级包
+
+一键升级仅接受由节点预先信任的 Ed25519 公钥签名的发布包。在独立的签名主机上生成并保管私钥，对与 Master 构建一致的源码签名。
+
+```bash
+umask 077
+openssl genpkey -algorithm ED25519 -out agent-signing-private.pem
+PYTHONPATH=web/backend python3 -m app.agent_release \
+  --signing-key agent-signing-private.pem --output-dir /tmp/ssl-sync-agent-release
+```
+
+将生成的 `public.pem` 和 `manifest.sig` 放入 Master 的 `config/agent-signing/`。HTTPS 安装脚本会将公钥固定到节点的 `/etc/ssl-sync-agent.pub`。已有节点可从可信渠道安装相同公钥。后续版本继续使用同一私钥签名，只发布公钥和签名。
 
 ## 本地开发
 
@@ -164,7 +186,9 @@ http://127.0.0.1:5173
 cd web/backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+python -m pytest
+export SSL_SYNC_SECRET_KEY="$(openssl rand -hex 32)"
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8080
 ```
 
@@ -218,18 +242,21 @@ journalctl -u cert-puller -n 100 -f
 
 ```bash
 cd web/frontend
-npm run lint
-npm run build
+npm run check
 ```
 
 ### 后端校验
 
 ```bash
-python3 -m compileall web/backend/app
+cd web/backend
+python -m pytest
+cd ../..
 bash -n cert-master-sync.sh
 bash -n cert-node-agent.sh
 bash -n cert-node-pull.sh
 bash -n install.sh
+bash tests/node-domain-resolution.sh
+bash tests/certificate-transactions.sh
 ```
 
 ## 存储与运行时目录
@@ -239,9 +266,9 @@ Docker Compose 默认挂载：
 - `./data` -> `/var/lib/ssl-cert-sync`
 - `./logs` -> `/var/log/ssl-cert-sync`
 - `./config` -> `/etc/ssl-cert-sync`
-- `${HOME}/.acme.sh` -> `/root/.acme.sh`
+- `./acme` -> `/var/lib/ssl-sync-acme`
 
-后端镜像内已内置 `acme.sh` 到 `/opt/acme.sh`。如果挂载进来的 `ACME Home` 为空，系统会自动补齐，不需要先手工安装。
+后端镜像将固定版本的 `acme.sh 3.1.7` 安装到 `/opt/acme.sh`。如果挂载进来的 `ACME Home` 为空，系统会自动补齐，不需要先手工安装。
 
 ## 已知边界
 

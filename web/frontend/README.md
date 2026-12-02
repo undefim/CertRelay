@@ -43,7 +43,14 @@
 
 使用 Node.js 22.23.4+、24.22.1+ 或 26.12.1+（分别限定在 22、24、26 主版本）。这些最低版本包含 2026-10-21 安全修复；安装、开发、构建和预览会拒绝较旧版本。
 
-使用 nvm 时，在本目录运行 `nvm install && nvm use`，再运行 `npm ci`。依赖升级后运行 `npm audit`、`node --test scripts/check-node-version.test.cjs`、`npm run lint` 和 `npm run build`。
+使用 nvm 时，在本目录运行 `nvm install && nvm use`，再运行 `npm ci`。没有 nvm 时，可以在现有 npm 下临时使用项目固定的 Node 版本。
+
+```bash
+npm exec --yes --package=node@22.23.4 -- npm ci
+npm exec --yes --package=node@22.23.4 -- npm run check
+```
+
+依赖升级后运行 `npm audit` 和 `npm run check`。
 
 样式构建使用 Tailwind CSS 4 和 `@tailwindcss/postcss`，保留 `tailwind.config.js` 中的主题配置，动画由 `tw-animate-css` 提供。组件源码保留在 `src/components/ui`，运行和构建不依赖 shadcn CLI。
 
@@ -51,7 +58,7 @@
 
 ```bash
 cd web/frontend
-npm install
+npm ci
 VITE_USE_MOCKS=true npm run dev
 ```
 
@@ -69,7 +76,7 @@ http://127.0.0.1:5173
 
 ```bash
 cd web/frontend
-npm install
+npm ci
 VITE_API_BASE_URL=http://127.0.0.1:8080/api npm run dev
 ```
 
@@ -83,8 +90,7 @@ VITE_USE_MOCKS=false
 ## 构建与校验
 
 ```bash
-npm run lint
-npm run build
+npm run check
 ```
 
 ## 多语言
