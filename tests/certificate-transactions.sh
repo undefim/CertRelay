@@ -30,6 +30,7 @@ curl() {
         shift
     done
     case "${config}" in
+        *'/slow.example.com/slow.example.com.sha256"'*) touch "${TEST_ROOT}/slow-started"; sleep 30 ;;
         *'/example.com/example.com.sha256"'*) cp "${TEST_ROOT}/incoming/cert.sha256" "${output}" ;;
         *'/example.com/example.com.cer"'*) cp "${TEST_ROOT}/incoming/example.com.cer" "${output}" ;;
         *'/example.com/example.com.key"'*) cp "${TEST_ROOT}/incoming/example.com.key" "${output}" ;;
@@ -42,12 +43,13 @@ export TEST_ROOT="${work}"
 
 config="${work}/node.conf"
 {
-    printf 'CERT_BASE_DIR=%q\nTMP_BASE=%q\nLOG_FILE=%q\n' "${work}/with space" "${work}/tmp" "${work}/node.log"
+    printf 'CERT_BASE_DIR=%q\nTMP_BASE=%q\nLOG_FILE=%q\nNODE_SERVICE_ERROR_FILE=%q\n' \
+        "${work}/with space" "${work}/tmp" "${work}/node.log" "${work}/service-error"
     cat <<'CONFIG'
 DOMAINS=(example.com)
 WEBDAV_URL=https://webdav.example.test/certs
 WEBDAV_AUTH=fixture:fixture-password
-SERVICE_TEST_CMD=false
+SERVICE_TEST_CMD='echo "Read-only file system" >&2; false'
 SERVICE_RELOAD_CMD=true
 TELEGRAM_ENABLED=0
 CONFIG
@@ -62,7 +64,8 @@ for file in example.com.cer example.com.key cert.sha256; do
     cmp "${cert_dir}/${file}" "${work}/original/${file}"
 done
 [[ ! -e "${cert_dir}/.deploy-pending" ]]
-grep -q '服务配置校验失败' "${work}/node.log" || exit 1
+grep -q '只读文件系统' "${work}/service-error"
+grep -q '服务命令失败' "${work}/node.log" || exit 1
 
 # A successful retry commits all three files and preserves the earlier log.
 printf '\nSERVICE_TEST_CMD=true\n' >> "${config}"
@@ -70,7 +73,7 @@ bash cert-node-pull.sh --config "${config}"
 for file in example.com.cer example.com.key cert.sha256; do
     cmp "${cert_dir}/${file}" "${work}/incoming/${file}"
 done
-grep -q '服务配置校验失败' "${work}/node.log"
+grep -q '服务命令失败' "${work}/node.log"
 grep -q '服务重载成功' "${work}/node.log"
 
 # Retention keeps matching versions even when the certificate directory has spaces.
@@ -103,6 +106,38 @@ for file in example.com.cer example.com.key cert.sha256; do
 done
 [[ ! -e "${cert_dir}/.delete-pending" ]]
 [[ -f "${keys[0]}" && -f "${chains[0]}" ]]
+
+# TERM while fetching the second domain preserves the first completed transaction.
+for file in example.com.cer example.com.key cert.sha256; do
+    cp "${work}/original/${file}" "${cert_dir}/${file}"
+done
+printf '\nDOMAINS=(example.com slow.example.com)\n' >> "${config}"
+python3 - "${config}" "${work}/slow-started" <<'PYTHON_TIMEOUT'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+config, marker = sys.argv[1], Path(sys.argv[2])
+process = subprocess.Popen(["bash", "cert-node-pull.sh", "--config", config], start_new_session=True)
+try:
+    deadline = time.monotonic() + 10
+    while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.025)
+    assert marker.exists(), "The second domain did not start"
+    os.killpg(process.pid, signal.SIGTERM)
+    assert process.wait(timeout=5) == 143
+finally:
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+PYTHON_TIMEOUT
+for file in example.com.cer example.com.key cert.sha256; do
+    cmp "${cert_dir}/${file}" "${work}/incoming/${file}"
+done
+[[ ! -e "${cert_dir}/.deploy-pending" ]]
 
 # A failed key upload leaves the published digest untouched and removes staging.
 # shellcheck disable=SC2329 # Invoked by the child sync scripts.

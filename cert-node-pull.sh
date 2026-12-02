@@ -3,7 +3,7 @@
 # cert-node-pull.sh
 # SSL 证书自动分发系统 - Node 端核心脚本（多域名版）
 # 功能: 循环处理每个域名: 拉取 SHA256 → 对比 → 下载 → 双重校验 → 原子更新
-#       所有域名处理完成后，统一执行一次服务重载（避免多次抖动）
+#       每个域名单独校验、重载和提交，避免后续下载超时影响已完成的域名
 #
 # 部署路径: /usr/local/bin/cert-node-pull.sh
 # 配置加载: /etc/default/cert-node
@@ -209,7 +209,7 @@ fetch_sha_via_master() {
     local http_code
     http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
         curl -q --config - --connect-timeout 10 -sS -o "${local_path}" -w "%{http_code}" \
-        --max-time 60 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
+        --max-time 30 --retry 2 --retry-max-time 45 --retry-delay 5 --retry-connrefused \
         "${MASTER_CERT_API_BASE}/${domain}/sha256")" || return 1
     if [[ "${http_code}" == "200" ]]; then
         log "INFO" "✅ 通过 Master API 获取 SHA256 成功: ${domain}"
@@ -225,7 +225,7 @@ fetch_bundle_via_master() {
     local http_code
     http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
         curl -q --config - --connect-timeout 10 -sS -o "${bundle_path}" -w "%{http_code}" \
-        --max-time 120 --max-filesize 1048576 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
+        --max-time 60 --max-filesize 1048576 --retry 2 --retry-max-time 75 --retry-delay 5 --retry-connrefused \
         "${MASTER_CERT_API_BASE}/${domain}/bundle")" || return 1
     if [[ "${http_code}" != "200" ]]; then
         log "ERROR" "❌ 通过 Master API 获取证书包失败 (HTTP ${http_code}): ${domain}"
@@ -385,7 +385,7 @@ commit_certificate() {
 
 cleanup_run() {
     trap - ERR
-    if [[ ${LOCK_ACQUIRED} == 1 && ${RELOAD_SUCCEEDED} == 0 ]]; then
+    if [[ ${LOCK_ACQUIRED} == 1 ]]; then
         local domain
         for domain in "${DOMAINS[@]}"; do
             restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
@@ -473,9 +473,24 @@ process_domain() {
         return 1
     fi
 
+    log "INFO" "[${domain}] 校验证书并重载服务"
+    local -x CERT_SYNC_CHANGED_DOMAINS
+    printf -v CERT_SYNC_CHANGED_DOMAINS '%s\n' "${domain}"
+    if ! run_service_cmd "服务校验" "${SERVICE_TEST_CMD}" ||
+        ! run_service_cmd "服务重载" "${SERVICE_RELOAD_CMD}"; then
+        local detail
+        detail="$(tail_cmd_output "${LAST_CMD_OUTPUT}")"
+        log "ERROR" "[${domain}] 服务命令失败，正在恢复更新前的证书"
+        restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
+        send_tg_msg "🚨 [ERROR] [${NODE_NAME}] ${domain} 服务命令失败" "${detail}"
+        return 1
+    fi
+    if ! commit_certificate "${domain}"; then
+        log "ERROR" "[${domain}] 无法提交同步标记，下次重新部署"
+        return 1
+    fi
     cleanup_tmp "${tmp_dir}"
-
-    log "INFO" "[${domain}] 证书文件已暂存，等待服务重载。到期: ${cert_expiry}"
+    log "INFO" "[${domain}] 服务重载成功，已提交证书。到期: ${cert_expiry}"
 
     # 把域名和到期时间传出去（通过全局数组）
     UPDATED_DOMAINS+=("${domain}")
@@ -514,53 +529,15 @@ main() {
         esac
     done
 
-    # 若有更新，统一执行一次服务重载
-    if [[ ${#UPDATED_DOMAINS[@]} -gt 0 ]]; then
-        local CERT_SYNC_CHANGED_DOMAINS
-        printf -v CERT_SYNC_CHANGED_DOMAINS '%s\n' "${UPDATED_DOMAINS[@]}"
-        export CERT_SYNC_CHANGED_DOMAINS
-        log "INFO" "执行服务校验: ${SERVICE_TEST_CMD}"
-        if ! run_service_cmd "服务校验" "${SERVICE_TEST_CMD}"; then
-            local test_output
-            test_output="$(tail_cmd_output "${LAST_CMD_OUTPUT}")"
-            log "ERROR" "❌ 服务配置校验失败，正在恢复更新前的证书"
-            send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 服务校验失败" \
-                "命令: ${SERVICE_TEST_CMD}"$'\n'"退出输出:"$'\n'"${test_output}"$'\n\n'"回滚域名: $(printf '%s\n' "${UPDATED_DOMAINS[@]}")"$'\n'"请手动检查 Nginx 配置"
-            exit 1
-        fi
-
-        log "INFO" "执行服务重载: ${SERVICE_RELOAD_CMD}"
-        if ! run_service_cmd "服务重载" "${SERVICE_RELOAD_CMD}"; then
-            local reload_output
-            reload_output="$(tail_cmd_output "${LAST_CMD_OUTPUT}")"
-            send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 服务重载失败" \
-                "命令: ${SERVICE_RELOAD_CMD}"$'\n'"退出输出:"$'\n'"${reload_output}"
-            exit 1
-        fi
-        RELOAD_SUCCEEDED=1
-        log "INFO" "✅ 服务重载成功"
-        local i update_list="" committed_count=0
+    if [[ ${#UPDATED_DOMAINS[@]} -gt 0 || ${#failed_domains[@]} -gt 0 ]]; then
+        local i update_list=""
         for i in "${!UPDATED_DOMAINS[@]}"; do
-            domain="${UPDATED_DOMAINS[$i]}"
-            if commit_certificate "${domain}"; then
-                committed_count=$((committed_count + 1))
-                update_list+="${domain} → 到期: ${UPDATED_EXPIRY[$i]}"$'\n'
-            else
-                log "ERROR" "[${domain}] 无法提交同步标记，下次重新部署"
-                failed_domains+=("${domain}")
-            fi
+            update_list+="${UPDATED_DOMAINS[$i]} → 到期: ${UPDATED_EXPIRY[$i]}"$'\n'
         done
-
-        local summary="更新: ${committed_count} 个 | 跳过: ${skipped} 个 | 失败: ${#failed_domains[@]} 个"$'\n\n'"${update_list}"
+        local summary="更新: ${#UPDATED_DOMAINS[@]} 个 | 跳过: ${skipped} 个 | 失败: ${#failed_domains[@]} 个"$'\n\n'"${update_list}"
         [[ ${#failed_domains[@]} -gt 0 ]] && summary+="失败: $(printf '%s\n' "${failed_domains[@]}")"
         local icon="✅"; [[ ${#failed_domains[@]} -gt 0 ]] && icon="⚠️"
         send_tg_msg "${icon} [INFO] [${NODE_NAME}] 证书更新汇总" "${summary}"
-    else
-        log "INFO" "所有域名证书均无变化，无需重载服务"
-        if [[ ${#failed_domains[@]} -gt 0 ]]; then
-            send_tg_msg "⚠️ [WARN] [${NODE_NAME}] 部分域名拉取失败" \
-                "失败: $(printf '%s\n' "${failed_domains[@]}")"
-        fi
     fi
 
     log "INFO" "======== [${NODE_NAME}] 拉取完成 更新:${#UPDATED_DOMAINS[@]} 跳过:${skipped} 失败:${#failed_domains[@]} ========"
@@ -580,7 +557,6 @@ trap 'on_unexpected_error "$?" "$LINENO"' ERR
 
 RUN_TMP=""
 LOCK_ACQUIRED=0
-RELOAD_SUCCEEDED=0
 trap cleanup_run EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT

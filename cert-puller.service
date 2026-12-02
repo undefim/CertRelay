@@ -10,6 +10,9 @@ Type=oneshot
 
 ExecStart=/usr/local/bin/cert-node-agent.sh
 Environment=CERT_SYNC_SYSTEMD=1
+RuntimeDirectory=cert-puller
+RuntimeDirectoryPreserve=yes
+ExecStopPost=/bin/bash -c 'if [[ "$$SERVICE_RESULT" == timeout ]]; then : > /run/cert-puller/timed-out; fi'
 
 # 安全加固
 User=root
@@ -26,7 +29,7 @@ ReadWritePaths=/usr/local/bin /etc/systemd/system -/var/backups/cert-node-agent
 RestrictSUIDSGID=yes
 
 # 单次同步的运行时限
-TimeoutStartSec=15min
+TimeoutStartSec=25min
 TimeoutStopSec=30s
 
 # 失败时不立即重试（由 timer 处理周期）

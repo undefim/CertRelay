@@ -133,6 +133,11 @@ shell_quote() {
     printf "'%s'" "${value}"
 }
 
+if [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && -f /run/cert-puller/timed-out ]]; then
+    log "WARN" "上次运行超过 systemd 超时限制，已提交的证书将保留。"
+    rm -f /run/cert-puller/timed-out
+fi
+
 if [[ -z "${NODE_TOKEN}" ]]; then
     log "INFO" "未配置节点令牌，使用传统独立拉取配置"
     exec "${PULL_SCRIPT}" --config "${CONFIG_FILE}"
@@ -174,7 +179,7 @@ curl_node_api() {
         args+=(-H "Content-Type: application/json" --data "${body}")
     fi
     http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
-        curl -q --config - --connect-timeout 10 --max-time 120 -sS -o "${output_file}" -w "%{http_code}" \
+        curl -q --config - --connect-timeout 10 --max-time 30 -sS -o "${output_file}" -w "%{http_code}" \
             "${args[@]}" "${NODE_API_BASE}${path}")" || transport_status=$?
 
     if [[ ${transport_status} -ne 0 || "${http_code}" != 2[0-9][0-9] ]]; then
