@@ -43,9 +43,6 @@ export function Jobs() {
     return true;
   });
 
-  // Read the open job from the live list so its status keeps up with polling.
-  const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null;
-
   return (
     <Page
       title={t("jobs.title")}
@@ -148,7 +145,7 @@ export function Jobs() {
         </CardContent>
       </Card>
 
-      <JobLogSheet job={selectedJob} onClose={() => setSelectedJobId(null)} />
+      <JobLogSheet jobId={selectedJobId} onClose={() => setSelectedJobId(null)} />
     </Page>
   );
 }
@@ -157,9 +154,15 @@ function JobLogSheet({ job, onClose }: { job: Job | null, onClose: () => void })
   const logEndRef = useRef<HTMLDivElement>(null);
   const { t, jobTypeLabel, statusLabel } = useI18n();
 
-  const { data: logData, isLoading } = useQuery<{ logs: string }>({
-    queryKey: ['job-logs', job?.id],
-    queryFn: () => api.get<{ logs: string }>(`/admin/jobs/${job?.id}/logs`),
+  const { data: job, isError: jobError, refetch: refetchJob } = useQuery<Job>({
+    queryKey: ['job', jobId],
+    queryFn: () => api.get<Job>(`/admin/jobs/${jobId}`),
+    enabled: !!jobId,
+    refetchInterval: ({ state }) => state.data?.status === 'running' ? 2000 : false,
+  });
+  const { data: logData, isError: logError, isLoading, refetch: refetchLogs } = useQuery<{ logs: string }>({
+    queryKey: ['job-logs', jobId, job?.status],
+    queryFn: () => api.get<{ logs: string }>(`/admin/jobs/${jobId}/logs`),
     enabled: !!job,
     refetchInterval: job?.status === 'running' ? 2000 : false,
   });
@@ -184,7 +187,7 @@ function JobLogSheet({ job, onClose }: { job: Job | null, onClose: () => void })
   };
 
   return (
-    <Sheet open={!!job} onOpenChange={(open) => !open && onClose()}>
+    <Sheet open={!!jobId} onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="flex h-full w-full flex-col gap-0 sm:max-w-2xl">
         <SheetHeader className="gap-1 border-b px-5 py-4 pr-14">
           <SheetTitle className="flex items-center gap-3">
@@ -214,7 +217,12 @@ function JobLogSheet({ job, onClose }: { job: Job | null, onClose: () => void })
             </Button>
           ) : null}
           <div className="h-full overflow-y-auto p-4 font-mono text-[13px]">
-            {isLoading ? (
+            {jobError || logError ? (
+              <EmptyState
+                title={t("jobs.logsLoadFailed")}
+                action={<Button variant="outline" onClick={() => void (jobError ? refetchJob() : refetchLogs())}>{t("common.retry")}</Button>}
+              />
+            ) : !job || isLoading ? (
               <div className="text-[#7d8f86]">{t("jobs.loadingLogs")}</div>
             ) : (
               <pre className="leading-relaxed break-words whitespace-pre-wrap">
