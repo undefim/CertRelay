@@ -5,7 +5,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=oneshot
 # 配置文件包含 Bash 数组，不能作为 systemd EnvironmentFile 解析。
 # cert-node-pull.sh 会自行 source /etc/default/cert-node。
 
@@ -19,9 +19,9 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 RestrictSUIDSGID=yes
 
-# 超时保护（simple 模式下 TimeoutStartSec 仅等待进程 ready，实际执行用 TimeoutStopSec 兜底）
-TimeoutStartSec=30
-TimeoutStopSec=10min
+# 单次同步的运行时限
+TimeoutStartSec=15min
+TimeoutStopSec=30s
 
 # 失败时不立即重试（由 timer 处理周期）
 Restart=no

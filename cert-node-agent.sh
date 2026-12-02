@@ -117,14 +117,14 @@ curl_node_api() {
     local output_file="${4:?missing output file}"
     local http_code
     if [[ -n "${body}" ]]; then
-        http_code="$(curl -sS -o "${output_file}" -w "%{http_code}" \
+        http_code="$(curl --connect-timeout 10 --max-time 120 -sS -o "${output_file}" -w "%{http_code}" \
             -X "${method}" \
             -H "Authorization: Bearer ${NODE_TOKEN}" \
             -H "Content-Type: application/json" \
             --data "${body}" \
             "${NODE_API_BASE}${path}")"
     else
-        http_code="$(curl -sS -o "${output_file}" -w "%{http_code}" \
+        http_code="$(curl --connect-timeout 10 --max-time 120 -sS -o "${output_file}" -w "%{http_code}" \
             -X "${method}" \
             -H "Authorization: Bearer ${NODE_TOKEN}" \
             "${NODE_API_BASE}${path}")"
@@ -159,7 +159,7 @@ PY
 detect_node_ip() {
     local candidate="${NODE_IP}"
     if [[ -z "${candidate}" && -n "${NODE_IP_DETECT_URL}" ]]; then
-        candidate="$(curl -fsS -4 --max-time 4 "${NODE_IP_DETECT_URL}" 2>/dev/null || true)"
+        candidate="$(curl --connect-timeout 4 -fsS -4 --max-time 4 "${NODE_IP_DETECT_URL}" 2>/dev/null || true)"
     fi
     python3 - "${candidate}" <<'PY'
 import ipaddress, sys
@@ -540,8 +540,8 @@ process_upgrade_command() {
 
     install -d -m 700 "${upgrade_dir}"
     log "INFO" "开始升级 Node Agent: ${AGENT_VERSION} -> ${target_version:-latest}"
-    http_code="$(curl -sS -L -o "${bundle_file}" -w "%{http_code}" \
-        --max-time 120 --retry 3 --retry-delay 3 --retry-connrefused \
+    http_code="$(curl --connect-timeout 10 -sS -L -o "${bundle_file}" -w "%{http_code}" \
+        --max-time 120 --retry 3 --retry-max-time 120 --retry-delay 3 --retry-connrefused \
         -H "Authorization: Bearer ${NODE_TOKEN}" \
         "${NODE_API_BASE}/agent/bundle")" || curl_status=$?
     if [[ ${curl_status} -ne 0 || "${http_code}" != "200" ]]; then
