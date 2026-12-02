@@ -297,8 +297,28 @@ async def list_dns_channels(db: Database = Depends(get_db)) -> list[dict[str, An
     return [public_dns_channel(row) for row in rows]
 
 
+_DNS_REQUIRED_FIELDS = {
+    "dns_cf": (("CF_Token",), ("CF_Key", "CF_Email")),
+    "dns_ali": (("Ali_Key", "Ali_Secret"),),
+    "dns_tencent": (("Tencent_SecretId", "Tencent_SecretKey"),),
+    "dns_dp": (("DP_Id", "DP_Key"),),
+    "dns_huaweicloud": (("HUAWEICLOUD_USERNAME", "HUAWEICLOUD_PASSWORD", "HUAWEICLOUD_DOMAIN_NAME"),),
+    "dns_gd": (("GD_Key", "GD_Secret"),),
+}
+
+
+def _require_dns_credentials(provider: str, credentials: dict[str, str]) -> None:
+    alternatives = _DNS_REQUIRED_FIELDS.get(provider)
+    if credentials and (alternatives is None or any(all(key in credentials for key in keys) for keys in alternatives)):
+        return
+    requirements = " or ".join(" + ".join(keys) for keys in alternatives) if alternatives else "plugin credentials"
+    raise HTTPException(status_code=400, detail={"error": f"{provider} requires {requirements}"})
+
+
 @router.post("/dns-channels")
 async def create_dns_channel(payload: DnsChannelCreate, db: Database = Depends(get_db)) -> dict[str, Any]:
+    credentials = {key: value for key, value in payload.credentials.items() if value.strip() and value != "***"}
+    _require_dns_credentials(payload.provider, credentials)
     now = iso_now()
     channel_id = f"c_{uuid4().hex}"
     db.execute(
@@ -306,7 +326,7 @@ async def create_dns_channel(payload: DnsChannelCreate, db: Database = Depends(g
         INSERT INTO dns_channels (id, name, provider, credentials_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (channel_id, payload.name, payload.provider, dumps(payload.credentials), now, now),
+        (channel_id, payload.name, payload.provider, dumps(credentials), now, now),
     )
     return _require_dns_channel(db, channel_id)
 
@@ -324,12 +344,14 @@ async def patch_dns_channel(channel_id: str, payload: DnsChannelPatch, db: Datab
     if payload.provider is not None:
         updates.append("provider = ?")
         params.append(payload.provider)
-    if payload.credentials is not None:
-        current = loads_object(row.get("credentials_json"))
-        merged = current if payload.provider is None or payload.provider == row["provider"] else {}
-        for key, value in payload.credentials.items():
-            if value and value != "***":
+    provider_changed = payload.provider is not None and payload.provider != row["provider"]
+    if payload.credentials is not None or provider_changed:
+        merged = {} if provider_changed else loads_object(row.get("credentials_json"))
+        for key, value in (payload.credentials or {}).items():
+            if value.strip() and value != "***":
                 merged[key] = value
+        if provider_changed:
+            _require_dns_credentials(payload.provider, merged)
         updates.append("credentials_json = ?")
         params.append(dumps(merged))
     if updates:

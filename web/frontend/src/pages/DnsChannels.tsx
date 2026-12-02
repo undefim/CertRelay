@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { api } from "../lib/api";
 import type { DnsChannel } from "../types/api";
 import { Button } from "../components/ui/button";
@@ -44,6 +44,7 @@ type FormValues = {
   id?: string;
   name: string;
   provider: string;
+  customProvider: string;
   credentials: Record<string, string>;
   customFields: { key: string; value: string }[];
 };
@@ -60,37 +61,40 @@ export function DnsChannels() {
   });
 
   const form = useForm<FormValues>({
-    defaultValues: { name: "", provider: "dns_cf", credentials: {}, customFields: [] },
+    defaultValues: { name: "", provider: "dns_cf", customProvider: "", credentials: {}, customFields: [] },
   });
 
-  const { fields: customFields, append, remove } = useFieldArray({
+  const { fields: customFields, append, remove, replace } = useFieldArray({
     control: form.control,
     name: "customFields"
   });
 
   const provider = useWatch({ control: form.control, name: 'provider' });
 
-  useEffect(() => {
-    if (provider === 'custom' && customFields.length === 0) {
-      append({ key: '', value: '' });
-    }
-  }, [provider, customFields.length, append]);
+  const customProvider = useWatch({ control: form.control, name: 'customProvider' });
+  const originalProvider = channels.find((channel) => channel.id === form.getValues('id'))?.provider;
+  const effectiveProvider = provider === 'custom' ? customProvider.trim() : provider;
+  const needsCredentials = originalProvider !== effectiveProvider;
+
+  const changeProvider = (value: string | null) => {
+    if (!value || value === provider) return;
+    form.unregister('credentials');
+    form.setValue('credentials', {});
+    form.setValue('customProvider', '');
+    replace(value === 'custom' ? [{ key: '', value: '' }] : []);
+    form.setValue('provider', value);
+  };
 
   const saveMutation = useMutation({
     mutationFn: (data: FormValues) => {
-      const payload: { name: string; provider: string; credentials: Record<string, string> } = { name: data.name, provider: data.provider, credentials: {} };
-
-      if (data.provider === 'custom') {
-        data.customFields.forEach(f => {
-          const key = f.key.trim();
-          const value = f.value.trim();
-          if (key && value) payload.credentials[key] = value;
-        });
-      } else {
-        payload.credentials = Object.fromEntries(
-          Object.entries(data.credentials).map(([key, value]) => [key, value.trim()]).filter(([, value]) => value !== '')
-        );
-      }
+      const entries = data.provider === 'custom'
+        ? data.customFields.map(({ key, value }) => [key.trim(), value.trim()])
+        : Object.entries(data.credentials ?? {}).map(([key, value]) => [key, value.trim()]);
+      const payload = {
+        name: data.name,
+        provider: data.provider === 'custom' ? data.customProvider.trim() : data.provider,
+        credentials: Object.fromEntries(entries.filter(([key, value]) => key && value)),
+      };
 
       if (data.id) return api.patch(`/admin/dns-channels/${data.id}`, payload);
       return api.post('/admin/dns-channels', payload);
@@ -98,7 +102,7 @@ export function DnsChannels() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['dns-channels'] });
       setIsAddOpen(false);
-      form.reset({ name: "", provider: "dns_cf", credentials: {}, customFields: [] });
+      form.reset({ name: "", provider: "dns_cf", customProvider: "", credentials: {}, customFields: [] });
       toast.success(t("dns.saved"));
     },
     onError: (err: unknown) => toast.error((err as Error).message || t("dns.saveFailed"))
@@ -121,12 +125,15 @@ export function DnsChannels() {
   });
 
   const onSubmit = (values: FormValues) => {
-    const isEdit = Boolean(values.id);
+    if (values.provider === 'custom' && !/^dns_[a-z0-9_]+$/.test(values.customProvider.trim())) {
+      toast.error(t("dns.pluginInvalid"));
+      return;
+    }
     const trimmedCredentials = Object.fromEntries(
       Object.entries(values.credentials || {}).map(([key, value]) => [key, value.trim()])
     );
 
-    if (!isEdit && values.provider === 'dns_cf') {
+    if (needsCredentials && values.provider === 'dns_cf') {
       const hasToken = Boolean(trimmedCredentials.CF_Token);
       const hasLegacyPair = Boolean(trimmedCredentials.CF_Key && trimmedCredentials.CF_Email);
       if (!hasToken && !hasLegacyPair) {
@@ -135,7 +142,7 @@ export function DnsChannels() {
       }
     }
 
-    if (!isEdit && values.provider !== 'dns_cf' && values.provider !== 'custom') {
+    if (needsCredentials && values.provider !== 'dns_cf' && values.provider !== 'custom') {
       const missingField = selectedProviderInfo.fields.find((field) => (field.requiredOnCreate ?? !field.optional) && !trimmedCredentials[field.name]);
       if (missingField) {
         toast.error(t("dns.requiredField", { field: missingField.name }));
@@ -143,8 +150,8 @@ export function DnsChannels() {
       }
     }
 
-    if (!isEdit && values.provider === 'custom') {
-      const invalidCustomField = values.customFields.find((field) => field.key.trim() === '' || field.value.trim() === '');
+    if (needsCredentials && values.provider === 'custom') {
+      const invalidCustomField = values.customFields.length === 0 || values.customFields.some((field) => !field.key.trim() || !field.value.trim());
       if (invalidCustomField) {
         toast.error(t("dns.customValidation"));
         return;
@@ -155,7 +162,7 @@ export function DnsChannels() {
   };
 
   const openEdit = (c: DnsChannel) => {
-    const isCustom = c.provider === 'custom';
+    const isCustom = c.provider === 'custom' || !PROVIDERS.some(({ id }) => id === c.provider);
     const cFields = isCustom ? Object.keys(c.credentials).map((k) => ({ key: k, value: '' })) : [];
 
     // For non-custom, we don't load the masked values into the form inputs to avoid sending '***' back
@@ -168,7 +175,8 @@ export function DnsChannels() {
     form.reset({
       id: c.id,
       name: c.name,
-      provider: c.provider,
+      provider: isCustom ? "custom" : c.provider,
+      customProvider: isCustom && c.provider !== "custom" ? c.provider : "",
       credentials: creds,
       customFields: cFields
     });
@@ -176,7 +184,7 @@ export function DnsChannels() {
   };
 
   const openAdd = () => {
-    form.reset({ id: undefined, name: "", provider: "dns_cf", credentials: {}, customFields: [] });
+    form.reset({ id: undefined, name: "", provider: "dns_cf", customProvider: "", credentials: {}, customFields: [] });
     setIsAddOpen(true);
   };
 
@@ -265,7 +273,7 @@ export function DnsChannels() {
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <form onSubmit={form.handleSubmit(onSubmit)}>
             <DialogHeader>
-              <DialogTitle>{form.getValues('id') ? t("dns.editTitle") : t("dns.addTitle")}</DialogTitle>
+              <DialogTitle>{!needsCredentials ? t("dns.editTitle") : t("dns.addTitle")}</DialogTitle>
               <DialogDescription>{t("dns.description")}</DialogDescription>
             </DialogHeader>
             <div className="grid gap-4 py-4">
@@ -275,7 +283,7 @@ export function DnsChannels() {
               </div>
               <div className="grid gap-2">
                 <Label htmlFor="provider">{t("table.provider")}</Label>
-                <Select value={provider} onValueChange={(val) => val && form.setValue('provider', val)}>
+                <Select value={provider} onValueChange={changeProvider}>
                   <SelectTrigger id="provider" className="w-full">
                     <SelectValue>{providerLabel}</SelectValue>
                   </SelectTrigger>
@@ -287,9 +295,15 @@ export function DnsChannels() {
                 </Select>
               </div>
 
+              {provider === 'custom' && (
+                <div className="grid gap-2">
+                  <Label htmlFor="custom-provider">{t("dns.pluginName")}</Label>
+                  <Input id="custom-provider" placeholder="dns_nsupdate" required {...form.register('customProvider')} />
+                </div>
+              )}
               <div className="space-y-4 rounded-lg border bg-muted/40 p-4">
                 <p className="text-sm font-medium">{t("dns.credentialsFor", { provider: selectedProviderInfo.name })}</p>
-                {form.getValues('id') && <p className="text-xs text-muted-foreground">{t("dns.keepExisting")}</p>}
+                {!needsCredentials && <p className="text-xs text-muted-foreground">{t("dns.keepExisting")}</p>}
 
                 {provider !== 'custom' ? (
                   selectedProviderInfo.fields.map((field: ProviderField) => (
@@ -301,8 +315,8 @@ export function DnsChannels() {
                       <Input
                         id={field.name}
                         type="password"
-                        required={!form.getValues('id') && (field.requiredOnCreate ?? !field.optional)}
-                        placeholder={form.getValues('id') ? "********" : ""}
+                        required={needsCredentials && (field.requiredOnCreate ?? !field.optional)}
+                        placeholder={!needsCredentials ? "********" : ""}
                         {...form.register(`credentials.${field.name}`)}
                       />
                       {field.hintKey ? <p className="text-xs text-muted-foreground">{t(field.hintKey)}</p> : null}
@@ -313,7 +327,7 @@ export function DnsChannels() {
                     {customFields.map((field, index) => (
                       <div key={field.id} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                         <Input placeholder={t("dns.customKey")} required {...form.register(`customFields.${index}.key`)} className="w-full sm:flex-1" />
-                        <Input type="password" placeholder={form.getValues('id') ? "********" : t("dns.customValue")} required={!form.getValues('id')} {...form.register(`customFields.${index}.value`)} className="w-full sm:flex-1" />
+                        <Input type="password" placeholder={!needsCredentials ? "********" : t("dns.customValue")} required={needsCredentials} {...form.register(`customFields.${index}.value`)} className="w-full sm:flex-1" />
                         <Button type="button" variant="ghost" size="icon" onClick={() => remove(index)} className="self-end sm:self-auto">
                           <X className="h-4 w-4" />
                         </Button>

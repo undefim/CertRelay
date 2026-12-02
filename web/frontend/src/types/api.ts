@@ -68,7 +68,7 @@ export interface NodeDetailResponse extends CertNode {
 export interface DnsChannel {
   id: string;
   name: string;
-  provider: 'dns_cf' | 'dns_ali' | 'dns_tencent' | 'dns_dp' | 'dns_huaweicloud' | 'dns_gd' | 'custom';
+  provider: string;
   credentials: Record<string, string>; // Masked on the frontend
   createdAt: string;
 }
