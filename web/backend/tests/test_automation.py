@@ -81,6 +81,35 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.query_one('SELECT status FROM jobs')['status'], 'failed')
         self.assertEqual(self.db.query_all('SELECT * FROM node_commands'), [])
 
+    async def test_domain_delete_handles_missing_busy_and_queued_cleanup(self):
+        from fastapi import HTTPException
+        from app.db import loads_object
+        from app.routers.admin import delete_domain
+
+        with self.assertRaises(HTTPException) as missing:
+            await delete_domain("missing", self.db, self.hub)
+        self.assertEqual(missing.exception.status_code, 404)
+        running = create_job(self.db, self.hub, "issue", "d")
+        with self.assertRaises(HTTPException) as conflict:
+            await delete_domain("d", self.db, self.hub)
+        self.assertEqual(conflict.exception.status_code, 409)
+        finish_job(self.db, self.hub, running["id"])
+        self.assertEqual(await delete_domain("d", self.db, self.hub), {"success": True})
+        self.assertIsNone(self.db.query_one("SELECT 1 FROM domains WHERE id = 'd'"))
+        command = self.db.query_one("SELECT * FROM node_commands")
+        self.assertEqual(command["node_id"], "n")
+        self.assertEqual(loads_object(command["payload_json"])["domainNames"], ["example.com"])
+        self.assertTrue(loads_object(command["payload_json"])["removedDomain"])
+
+    async def test_node_delete_returns_404_on_repeat(self):
+        from fastapi import HTTPException
+        from app.routers.admin import delete_node
+
+        await delete_node("n", self.db, self.hub)
+        with self.assertRaises(HTTPException) as missing:
+            await delete_node("n", self.db, self.hub)
+        self.assertEqual(missing.exception.status_code, 404)
+
     async def test_concurrent_issue_requests_get_conflict(self):
         from fastapi import HTTPException
         from app.routers.admin import run_domain_action

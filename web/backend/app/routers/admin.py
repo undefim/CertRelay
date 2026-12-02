@@ -14,7 +14,10 @@ from ..config import AppConfig
 from ..db import Database, dumps, loads_object, merged_settings
 from ..deps import get_db, get_event_hub
 from ..events import EventHub
-from ..jobs import AcmeBusyError, JobDomainMissingError, append_log, create_job, finish_job, get_job, job_from_row
+from ..jobs import (
+    RUNNING_ACME_JOBS, AcmeBusyError, JobDomainMissingError, append_log, create_job, finish_job, get_job,
+    insert_running_job, job_from_row,
+)
 from ..live_ops import (
     cleanup_bundle,
     extract_domain_bundle,
@@ -39,6 +42,7 @@ from ..schemas import (
     SettingsPayload,
     TelegramSettings,
     WebDavSettings,
+    validate_domain,
 )
 from ..security import admin_session_current, hash_secret, new_node_token, require_admin
 from ..serializers import public_assignment, public_dns_channel, public_domain, public_node
@@ -150,8 +154,48 @@ async def patch_domain(domain_id: str, payload: DomainPatch, db: Database = Depe
 
 
 @router.delete("/domains/{domain_id}")
-async def delete_domain(domain_id: str, db: Database = Depends(get_db)) -> dict[str, bool]:
-    db.execute("DELETE FROM domains WHERE id = ?", (domain_id,))
+async def delete_domain(
+    domain_id: str, db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub),
+) -> dict[str, bool]:
+    now = iso_now()
+    queued = []
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT domain, dns_channel_id FROM domains WHERE id = ?", (domain_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail={"error": "Domain not found"})
+        busy = conn.execute(
+            f"SELECT 1 FROM jobs WHERE {RUNNING_ACME_JOBS} "
+            "AND (target_id IN (?, 'bulk') OR (type = 'test_dns' AND target_id = ?)) LIMIT 1",
+            (domain_id, row["dns_channel_id"]),
+        ).fetchone()
+        if busy:
+            raise HTTPException(status_code=409, detail={"error": "A certificate operation is running for this domain"})
+        try:
+            domain = validate_domain(row["domain"])
+        except ValueError:
+            # Legacy invalid names must never enter a node filesystem command.
+            domain = None
+        if domain:
+            for node in conn.execute(
+                "SELECT n.id, n.name FROM nodes n JOIN node_assignments a ON a.node_id = n.id WHERE a.domain_id = ?",
+                (domain_id,),
+            ).fetchall():
+                job_id = insert_running_job(conn, "delete", node["id"], node["name"],
+                                            f"[INFO] Queued removal of {domain} after deleting the domain.\n")
+                command = {"domainIds": [domain_id], "domainNames": [domain], "removedDomain": True}
+                conn.execute(
+                    """
+                    INSERT INTO node_commands (id, node_id, job_id, type, payload_json, status, created_at, updated_at)
+                    VALUES (?, ?, ?, 'delete_domains', ?, 'pending', ?, ?)
+                    """,
+                    (f"cmd_{uuid4().hex}", node["id"], job_id, dumps(command), now, now),
+                )
+                queued.append((job_id, node["id"]))
+        conn.execute("DELETE FROM domains WHERE id = ?", (domain_id,))
+    for job_id, node_id in queued:
+        event_hub.publish("job_started", "info", f"Queued certificate cleanup for {domain}",
+                          {"jobId": job_id, "nodeId": node_id, "type": "delete"})
     return {"success": True}
 
 
@@ -488,8 +532,19 @@ async def patch_node(node_id: str, payload: NodePatch, request: Request, db: Dat
 
 
 @router.delete("/nodes/{node_id}")
-async def delete_node(node_id: str, db: Database = Depends(get_db)) -> dict[str, bool]:
-    db.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+async def delete_node(
+    node_id: str, db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub),
+) -> dict[str, bool]:
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,)).rowcount:
+            raise HTTPException(status_code=404, detail={"error": "Node not found"})
+        jobs = conn.execute(
+            "SELECT id FROM jobs WHERE target_id = ? AND type IN ('deploy', 'delete', 'upgrade') AND status = 'running'",
+            (node_id,),
+        ).fetchall()
+    for job in jobs:
+        finish_job(db, event_hub, job["id"], "failed", "Node was deleted")
     return {"success": True}
 
 

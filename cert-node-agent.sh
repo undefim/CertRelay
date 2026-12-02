@@ -252,11 +252,13 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 for item in data.get("commands", []):
     payload = item.get("payload") or {}
     domain_ids = payload.get("domainIds") or []
+    removed_names = payload.get("domainNames") or [] if payload.get("removedDomain") is True else []
     print("\t".join([
         item.get("id") or "",
         item.get("type") or "",
         ",".join(domain_ids) or "-",
-        str(payload.get("targetVersion") or ""),
+        str(payload.get("targetVersion") or "-"),
+        ",".join(removed_names) or "-",
     ]))
 PY
 )
@@ -354,7 +356,16 @@ delete_certificates_for_domains() (
     flock -n "${lock_fd}" || { log "ERROR" "其他证书操作正在运行"; return 1; }
 
     for domain in "${domains[@]}"; do
+        # Deleted domains are no longer in the assignments list.
+        if [[ ${#domain} -gt 253 || ! "${domain}" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])$ ]]; then
+            log "ERROR" "无效的证书域名"
+            return 1
+        fi
         cert_dir="${CERT_BASE_DIR}/${domain}"
+        if [[ -L "${cert_dir}" ]]; then
+            log "ERROR" "证书目录不能是符号链接: ${cert_dir}"
+            return 1
+        fi
         pending="${cert_dir}/.delete-pending"
         restore_deleted_certificates "${cert_dir}" || return 1
         for file in "${cert_dir}/${domain}.key" "${cert_dir}/${domain}.cer" "${cert_dir}/cert.sha256"; do
@@ -515,7 +526,7 @@ if mode == "delete":
             for item in error_items
         ] or [", ".join(names)]
         summary = f"节点 {node_name} 删除本地证书失败。\n目标域名: {', '.join(names)}\n失败详情: {'; '.join(failed_parts)}"
-        error = str(error_items[0].get("lastError") or "Node certificate deletion failed.")
+        error = str(error_items[0]["lastError"]) if error_items else "Node certificate deletion failed."
 else:
     synced = [item_name(item) for item in items if item.get("status") == "synced"]
     pending = [item_name(item) for item in items if item.get("status") == "pending"]
@@ -584,6 +595,25 @@ process_delete_command() {
     ack_summary="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("summary") or "")' <<< "${ack_payload}")"
     ack_command_single "${command_id}" "${ack_status}" "${ack_error}" "${ack_summary}"
     [[ "${ack_status}" == "completed" ]]
+}
+
+process_removed_domain_command() {
+    local command_id="$1" names="$2"
+    local domain selected=() candidates=()
+    IFS=',' read -r -a candidates <<< "${names}"
+    for domain in "${candidates[@]}"; do
+        # Keep the certificate if this domain has since been assigned again.
+        [[ -n "${domain}" && -z "${DOMAIN_IDS[${domain}]:-}" ]] || continue
+        selected+=("${domain}")
+    done
+    if [[ ${#selected[@]} -eq 0 ]]; then
+        ack_command_single "${command_id}" completed "" "Certificate kept because the domain is assigned again."
+    elif delete_certificates_for_domains "${selected[@]}"; then
+        ack_command_single "${command_id}" completed "" "Removed certificates for: ${selected[*]}"
+    else
+        ack_command_single "${command_id}" failed "Node certificate deletion failed. Check the node log."
+        return 1
+    fi
 }
 
 process_upgrade_command() {
@@ -720,13 +750,18 @@ main() {
     local overall_exit_code=0
     local row
     for row in "${COMMAND_ROWS[@]}"; do
-        local command_id command_type domain_ids_csv target_version
-        IFS=$'\t' read -r command_id command_type domain_ids_csv target_version <<< "${row}"
+        local command_id command_type domain_ids_csv target_version removed_names
+        IFS=$'\t' read -r command_id command_type domain_ids_csv target_version removed_names <<< "${row}"
         [[ -n "${command_id}" ]] || continue
         [[ "${domain_ids_csv}" == "-" ]] && domain_ids_csv=""
 
         if [[ "${command_type}" == "upgrade_agent" ]]; then
             process_upgrade_command "${command_id}" "${target_version}" || overall_exit_code=1
+            continue
+        fi
+
+        if [[ "${command_type}" == "delete_domains" && -n "${removed_names}" && "${removed_names}" != "-" ]]; then
+            process_removed_domain_command "${command_id}" "${removed_names}" || overall_exit_code=1
             continue
         fi
 

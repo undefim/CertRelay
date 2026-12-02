@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from collections.abc import Iterable
 from datetime import timedelta
 from typing import Any
@@ -39,9 +40,6 @@ def create_job(
     *,
     required_domains: Iterable[str] = (),
 ) -> dict[str, Any]:
-    now = iso_now()
-    job_id = f"job_{uuid4().hex}"
-    log = first_log or f"[INFO] Created {job_type} job for {target_name or target_id}\n"
     with db.connect() as conn:
         if job_type in ACME_JOB_TYPES and target_id != "settings":
             # Acquire SQLite's writer lock before checking and reserving the slot.
@@ -51,14 +49,7 @@ def create_job(
             for domain_id in required_domains:
                 if not conn.execute("SELECT 1 FROM domains WHERE id = ?", (domain_id,)).fetchone():
                     raise JobDomainMissingError(domain_id)
-        conn.execute(
-            """
-            INSERT INTO jobs
-                (id, type, target_id, target_name, status, started_at, ended_at, duration_ms, error, log_text, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
-            """,
-            (job_id, job_type, target_id, target_name, "running", now, log, now, now),
-        )
+        job_id = insert_running_job(conn, job_type, target_id, target_name, first_log)
     event_hub.publish(
         "job_started",
         "info",
@@ -66,6 +57,22 @@ def create_job(
         {"jobId": job_id, "targetId": target_id, "type": job_type},
     )
     return get_job(db, job_id)
+
+
+def insert_running_job(
+    conn: sqlite3.Connection, job_type: str, target_id: str, target_name: str | None, first_log: str | None,
+) -> str:
+    now = iso_now()
+    job_id = f"job_{uuid4().hex}"
+    log = first_log or f"[INFO] Created {job_type} job for {target_name or target_id}\n"
+    conn.execute(
+        """
+        INSERT INTO jobs (id, type, target_id, target_name, status, started_at, log_text, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)
+        """,
+        (job_id, job_type, target_id, target_name, now, log, now, now),
+    )
+    return job_id
 
 
 def append_log(db: Database, job_id: str, line: str) -> None:
