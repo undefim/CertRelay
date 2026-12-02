@@ -10,6 +10,7 @@ function isSupportedNodeVersion(version) {
 
 if (require.main === module && !isSupportedNodeVersion(process.versions.node)) {
   console.error(`Node.js ${process.versions.node} is unsupported. Use Node.js 22.23.4+, 24.22.1+, or 26.12.1+ in those release lines (2026-10-21 security fixes).`);
+  console.error("From web/frontend, run nvm install && nvm use, or npm exec --yes --package=node@22.23.4 -- npm run check.");
   process.exitCode = 1;
 }
 

@@ -14,6 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SSL_SYNC_DATA_DIR=/var/lib/ssl-cert-sync \
     SSL_SYNC_LOG_DIR=/var/log/ssl-cert-sync \
     SSL_SYNC_RUNTIME_CONFIG_DIR=/etc/ssl-cert-sync \
+    SSL_SYNC_RUNTIME_TMP_DIR=/tmp/ssl-sync-runtime \
     SSL_SYNC_DEFAULT_ACME_HOME=/var/lib/ssl-sync-acme \
     HOME=/var/lib/ssl-cert-sync \
     SSL_SYNC_FRONTEND_DIST=/app/frontend-dist

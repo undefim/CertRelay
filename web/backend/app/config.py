@@ -32,16 +32,12 @@ def load_config() -> AppConfig:
     default_data_dir = backend_root / ".data"
     default_log_dir = backend_root / ".logs"
     default_frontend_dist = _default_frontend_dist(backend_root)
-    default_runtime_config_dir = Path(os.getenv("SSL_SYNC_RUNTIME_CONFIG_DIR", "/etc/ssl-cert-sync")).expanduser()
-    default_runtime_tmp_dir = Path(os.getenv("SSL_SYNC_RUNTIME_TMP_DIR", "/tmp/ssl-sync-runtime")).expanduser()
-    default_bundled_acme_home = Path(os.getenv("SSL_SYNC_BUNDLED_ACME_HOME", "/opt/acme.sh")).expanduser()
-
     data_dir = Path(os.getenv("SSL_SYNC_DATA_DIR", str(default_data_dir))).expanduser()
     log_dir = Path(os.getenv("SSL_SYNC_LOG_DIR", str(default_log_dir))).expanduser()
     db_path = Path(os.getenv("SSL_SYNC_DB_PATH", str(data_dir / "ssl-sync.db"))).expanduser()
-    runtime_config_dir = Path(os.getenv("SSL_SYNC_RUNTIME_CONFIG_DIR", str(default_runtime_config_dir))).expanduser()
-    runtime_tmp_dir = Path(os.getenv("SSL_SYNC_RUNTIME_TMP_DIR", str(default_runtime_tmp_dir))).expanduser()
-    bundled_acme_home = Path(os.getenv("SSL_SYNC_BUNDLED_ACME_HOME", str(default_bundled_acme_home))).expanduser()
+    runtime_config_dir = Path(os.getenv("SSL_SYNC_RUNTIME_CONFIG_DIR", str(data_dir / "runtime-config"))).expanduser()
+    runtime_tmp_dir = Path(os.getenv("SSL_SYNC_RUNTIME_TMP_DIR", str(data_dir / "runtime-tmp"))).expanduser()
+    bundled_acme_home = Path(os.getenv("SSL_SYNC_BUNDLED_ACME_HOME", "/opt/acme.sh")).expanduser()
     frontend_dist_raw = os.getenv("SSL_SYNC_FRONTEND_DIST", str(default_frontend_dist))
     frontend_dist = Path(frontend_dist_raw).expanduser() if frontend_dist_raw else None
     origins = [
