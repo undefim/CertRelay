@@ -12,7 +12,7 @@ import { useForm, useWatch } from "react-hook-form";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { Save, Bell, HardDrive, Terminal, Languages, Download, Upload, Shield } from "lucide-react";
 import { type Language, useI18n } from "../components/LocaleProvider";
-import { Page } from "../components/Page";
+import { EmptyState, Page } from "../components/Page";
 import { Skeleton } from "../components/ui/skeleton";
 
 export function Settings() {
@@ -25,7 +25,7 @@ export function Settings() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
 
-  const { data: settings, isLoading } = useQuery<SettingsType>({
+  const { data: settings, isLoading, isError, refetch } = useQuery<SettingsType>({
     queryKey: ['settings'],
     queryFn: () => api.get('/admin/settings'),
   });
@@ -96,7 +96,7 @@ export function Settings() {
   });
 
   const onSubmit = (values: SettingsType) => {
-    updateMutation.mutate(values);
+    if (settings && !isError) updateMutation.mutate(values);
   };
 
   const downloadBackup = async () => {
@@ -169,6 +169,17 @@ export function Settings() {
           <Skeleton className="h-48 rounded-xl" />
           <Skeleton className="h-72 rounded-xl" />
         </div>
+      </Page>
+    );
+  }
+
+  if (isError || !settings) {
+    return (
+      <Page title={t("settings.title")} className="max-w-3xl">
+        <EmptyState
+          title={t("settings.loadFailed")}
+          action={<Button variant="outline" onClick={() => void refetch()}>{t("common.retry")}</Button>}
+        />
       </Page>
     );
   }
