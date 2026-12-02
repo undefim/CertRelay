@@ -6,6 +6,7 @@ interface AuthContextType {
   token: string | null;
   login: (token: string) => void;
   logout: () => void;
+  replaceToken: (token: string) => void;
 }
 
 const AuthContext = createContext<AuthContextType | null>(null);
@@ -33,14 +34,18 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     return () => window.removeEventListener('unauthorized', handleUnauthorized);
   }, [logout]);
 
-  const login = (newToken: string) => {
+  const replaceToken = (newToken: string) => {
     localStorage.setItem('auth_token', newToken);
     setToken(newToken);
+  };
+
+  const login = (newToken: string) => {
+    replaceToken(newToken);
     navigate('/', { replace: true });
   };
 
   return (
-    <AuthContext.Provider value={{ token, login, logout }}>
+    <AuthContext.Provider value={{ token, login, logout, replaceToken }}>
       {children}
     </AuthContext.Provider>
   );

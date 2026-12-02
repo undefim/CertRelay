@@ -66,6 +66,10 @@ class AuthAccountResponse(BaseModel):
     username: str
 
 
+class AuthAccountUpdateResponse(AuthAccountResponse):
+    token: str
+
+
 class BootstrapRequest(BaseModel):
     username: str
     password: str

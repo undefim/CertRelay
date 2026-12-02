@@ -75,8 +75,8 @@ def create_app() -> FastAPI:
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_request: Request, exc: HTTPException):
         if isinstance(exc.detail, dict):
-            return JSONResponse(status_code=exc.status_code, content=exc.detail)
-        return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
+            return JSONResponse(status_code=exc.status_code, headers=exc.headers, content=exc.detail)
+        return JSONResponse(status_code=exc.status_code, headers=exc.headers, content={"error": str(exc.detail)})
 
     app.include_router(auth.router)
     app.include_router(admin.router)

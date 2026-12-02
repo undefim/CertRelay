@@ -48,6 +48,8 @@ def verify_signed_token(config: AppConfig, token: str, kind: str | None = None) 
     if "." not in token:
         return None
     body, signature = token.rsplit(".", 1)
+    if not body.isascii() or not signature.isascii():
+        return None
     expected = hmac.new(config.secret_key.encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         return None
@@ -60,7 +62,7 @@ def verify_signed_token(config: AppConfig, token: str, kind: str | None = None) 
     if kind is not None and payload.get("kind") != kind:
         return None
     exp = payload.get("exp")
-    if not isinstance(exp, int) or exp < int(time.time()):
+    if not isinstance(exp, int) or exp <= int(time.time()):
         return None
     return payload
 
@@ -104,6 +106,23 @@ def _extract_bearer(authorization: str | None) -> str | None:
     return token
 
 
+def create_admin_token(config: AppConfig, auth: dict[str, Any]) -> str:
+    return create_signed_token(config, auth["username"], "admin",
+                               extra={"pwv": hash_secret(auth["passwordHash"])[:32]})
+
+
+def admin_session_current(db: Database, payload: dict[str, Any]) -> bool:
+    from .db import merged_auth_state
+
+    row = db.query_one("SELECT value FROM app_settings WHERE key = 'auth'")
+    auth = merged_auth_state(row["value"] if row else None)
+    return bool(
+        auth["initialized"] and payload["exp"] > int(time.time())
+        and payload.get("sub") == auth["username"]
+        and payload.get("pwv") == hash_secret(auth["passwordHash"])[:32]
+    )
+
+
 async def require_admin(
     request: Request,
     authorization: str | None = Header(default=None),
@@ -113,7 +132,7 @@ async def require_admin(
     raw_token = _extract_bearer(authorization) or token
     if raw_token:
         payload = verify_signed_token(config, raw_token, kind="admin")
-        if payload is not None:
+        if payload is not None and admin_session_current(request.app.state.db, payload):
             return payload
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={"error": "Unauthorized"})
 

@@ -189,6 +189,14 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS login_attempts (
+    bucket TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_login_attempts_expires ON login_attempts(expires_at);
+
 CREATE TABLE IF NOT EXISTS dns_channels (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

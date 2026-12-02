@@ -12,10 +12,12 @@ import { useForm, useWatch } from "react-hook-form";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { Save, Bell, HardDrive, Terminal, Languages, Download, Upload, Shield } from "lucide-react";
 import { type Language, useI18n } from "../components/LocaleProvider";
+import { useAuth } from "../components/AuthProvider";
 import { EmptyState, Page } from "../components/Page";
 import { Skeleton } from "../components/ui/skeleton";
 
 export function Settings() {
+  const { replaceToken } = useAuth();
   const queryClient = useQueryClient();
   const { language, setLanguage, t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -83,8 +85,9 @@ export function Settings() {
     onError: (err: unknown) => toast.error(t("settings.restoreFailed", { message: (err as Error).message }))
   });
   const updateAccountMutation = useMutation({
-    mutationFn: (payload: { username: string; currentPassword: string; newPassword: string }) => api.patch<AuthAccount>('/auth/account', payload),
+    mutationFn: (payload: { username: string; currentPassword: string; newPassword: string }) => api.patch<AuthAccount & { token: string }>('/auth/account', payload),
     onSuccess: async (data) => {
+      replaceToken(data.token);
       setAccountUsernameDraft(data.username);
       setCurrentPassword("");
       setNewPassword("");
