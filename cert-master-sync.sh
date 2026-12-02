@@ -230,6 +230,7 @@ ensure_webdav_dir() {
         -u "${WEBDAV_AUTH}" \
         -X MKCOL "${remote_url}" 2>/dev/null) || true
     log "INFO" "MKCOL ${remote_url} → HTTP ${http_code}"
+    [[ "${http_code}" == "201" || "${http_code}" == "405" ]]
 }
 
 bootstrap_acme_home() {
@@ -325,11 +326,14 @@ setup_dns_credentials() {
 }
 
 # ── 7. 处理单个域名（申请 → 提取 → 上传）────────────────────────────────────
-process_domain() {
+process_domain() (
     local domain="$1"
     local is_new=0
-    local staging_dir="${STAGING_BASE}/${domain}"
-    install -d -m 700 "${staging_dir}"
+    local staging_dir
+    staging_dir="$(mktemp -d "${STAGING_BASE}/${domain}.XXXXXX")" || return 1
+    trap 'shred -u -- "${staging_dir}/privkey.pem" 2>/dev/null || true; rm -rf -- "${staging_dir}"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
 
     log "INFO" "---- 处理域名: *.${domain} ----"
 
@@ -406,7 +410,6 @@ process_domain() {
 
     if [[ "${DNS_TEST_ONLY}" == "1" ]]; then
         log "INFO" "[${domain}] ✅ DNS API 实测通过（acme.sh staging）"
-        find "${staging_dir}" -type f -exec shred -u {} \; 2>/dev/null || rm -f "${staging_dir}"/* 2>/dev/null || true
         return 0
     fi
 
@@ -431,13 +434,12 @@ process_domain() {
         notify_domain_tg "🚨 [ERROR] 证书提取失败: ${domain}" "key 或 fullchain 文件为空"
         return 1
     fi
-    chmod 600 "${key_file}"; chmod 644 "${chain_file}"
 
     # 6c. 私钥与证书一致性校验（兼容 RSA 和 ECC/ECDSA）
     # 注意: openssl pkey 不加 -noout，否则 -noout 会抑制 -pubout 的输出
     local key_pub cert_pub
-    key_pub="$(openssl pkey -pubout -in "${key_file}"    2>/dev/null | sha256sum | awk '{print $1}')"
-    cert_pub="$(openssl x509 -pubkey -noout -in "${chain_file}" 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -pubout -in "${key_file}"    2>/dev/null | sha256sum | awk '{print $1}')" || return 1
+    cert_pub="$(openssl x509 -pubkey -noout -in "${chain_file}" 2>/dev/null | sha256sum | awk '{print $1}')" || return 1
     if [[ -z "${key_pub}" ]] || [[ "${key_pub}" != "${cert_pub}" ]]; then
         log "ERROR" "[${domain}] 私钥与证书公钥不匹配，禁止上传 (key=${key_pub:0:12}... cert=${cert_pub:0:12}...)"
         notify_domain_tg "🚨 [ERROR] 证书一致性校验失败: ${domain}" "私钥与证书公钥不匹配，已中止上传"
@@ -446,31 +448,24 @@ process_domain() {
     log "INFO" "[${domain}] ✅ 私钥与证书一致性校验通过"
 
     local cert_expiry
-    cert_expiry="$(openssl x509 -noout -enddate -in "${chain_file}" | cut -d= -f2)"
+    cert_expiry="$(openssl x509 -noout -enddate -in "${chain_file}" | cut -d= -f2)" || return 1
 
     # 6d. 计算 SHA256（对 fullchain.pem 计算）
     local sha256_file="${staging_dir}/cert.sha256"
     local cert_sha256
-    cert_sha256="$(sha256sum "${chain_file}" | awk '{print $1}')"
-    echo "${cert_sha256}" > "${sha256_file}"
+    cert_sha256="$(sha256sum "${chain_file}" | awk '{print $1}')" || return 1
+    printf '%s\n' "${cert_sha256}" > "${sha256_file}" || return 1
     log "INFO" "[${domain}] SHA256: ${cert_sha256}"
 
     # 6e. 确保 WebDAV 子目录存在，再上传（sha256 最后，防竞态）
-    ensure_webdav_dir "${domain}"
-    local upload_failed=0
-    push_to_openlist "${key_file}"    "${domain}/${domain}.key"    || upload_failed=1
-    push_to_openlist "${chain_file}"  "${domain}/${domain}.cer"    || upload_failed=1
-    push_to_openlist "${sha256_file}" "${domain}/${domain}.sha256" || upload_failed=1
-
-    if [[ ${upload_failed} -eq 1 ]]; then
-        log "ERROR" "[${domain}] 部分文件上传失败"
+    if ! ensure_webdav_dir "${domain}" ||
+        ! push_to_openlist "${chain_file}" "${domain}/${domain}.cer" ||
+        ! push_to_openlist "${key_file}" "${domain}/${domain}.key" ||
+        ! push_to_openlist "${sha256_file}" "${domain}/${domain}.sha256"; then
+        log "ERROR" "[${domain}] 文件上传失败"
         notify_domain_tg "🚨 [ERROR] 上传失败: ${domain}" "WebDAV: ${WEBDAV_URL}/${domain}/"
         return 1
     fi
-
-    # 6f. 安全擦除暂存文件
-    find "${staging_dir}" -type f -exec shred -u {} \; 2>/dev/null || \
-        rm -f "${staging_dir}"/*.pem "${staging_dir}"/*.sha256 2>/dev/null || true
 
     # 7g. 成功通知
     local notify_title="✅ [SUCCESS] 证书同步: ${domain}"
@@ -493,12 +488,13 @@ SHA256: ${cert_sha256}
     else
         return 0
     fi
-}
+)
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 main() {
     (umask 027; : >> "${LOG_FILE}")
     pre_check
+    install -d -m 700 "${STAGING_BASE}"
 
     local updated_domains=()
     local new_domains=()

@@ -83,8 +83,8 @@ def upload_domain_bundle(settings: dict[str, Any], domain: str, bundle: DomainBu
 
     remote_dir = f"{base_url}/{domain}"
     _webdav_request(f"{remote_dir}/", auth, method="MKCOL", ok_statuses={201, 405})
-    _upload_file(f"{remote_dir}/{domain}.key", auth, bundle.key_file)
     _upload_file(f"{remote_dir}/{domain}.cer", auth, bundle.chain_file)
+    _upload_file(f"{remote_dir}/{domain}.key", auth, bundle.key_file)
     _upload_file(f"{remote_dir}/{domain}.sha256", auth, sha_file)
 
 
