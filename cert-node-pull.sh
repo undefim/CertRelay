@@ -10,7 +10,7 @@
 # 权限:     chmod 750 /usr/local/bin/cert-node-pull.sh
 ################################################################################
 
-set -euo pipefail
+set -Eeuo pipefail
 IFS=$'\n\t'
 
 # systemd 的默认 PATH 可能缺少 /usr/sbin 或自定义 nginx 路径，导致脚本内
@@ -346,6 +346,7 @@ commit_certificate() {
     # Rename the journal first so interruption while pruning cannot undo a reload.
     local committed; committed="$(mktemp -d "${cert_dir}/.deploy-completed.XXXXXX")" || return 1
     mv -- "${cert_dir}/.deploy-pending" "${committed}/backup" || return 1
+    mv -f -- "${committed}/backup/cert.sha256" "${cert_dir}/cert.sha256" || return 1
     local old="${committed}/backup/old"
     if [[ -f "${old}/${domain}.key" && -f "${old}/${domain}.cer" ]]; then
         timestamp="$(date '+%Y%m%d_%H%M%S')-${committed##*.}"
@@ -399,7 +400,9 @@ process_domain() {
     # 5b. 对比本地 SHA256（一致则静默跳过）
     if [[ -f "${sha256_file}" && -s "${cert_dir}/${domain}.key" && -s "${cert_dir}/${domain}.cer" ]]; then
         local local_sha256; local_sha256="$(tr -d '[:space:]' < "${sha256_file}")"
-        if [[ "${remote_sha256}" == "${local_sha256}" ]]; then
+        local local_chain_sha
+        local_chain_sha="$(sha256sum "${cert_dir}/${domain}.cer" | awk '{print $1}')" || return 1
+        if [[ "${remote_sha256}" == "${local_sha256}" && "${remote_sha256}" == "${local_chain_sha}" ]]; then
             log "INFO" "[${domain}] SHA256 一致，无需更新"
             cleanup_tmp "${tmp_dir}"
             return 2  # 特殊返回值：跳过
@@ -448,7 +451,7 @@ process_domain() {
 
     cleanup_tmp "${tmp_dir}"
 
-    log "INFO" "[${domain}] ✅ 证书已部署，到期: ${cert_expiry}"
+    log "INFO" "[${domain}] 证书文件已暂存，等待服务重载。到期: ${cert_expiry}"
 
     # 把域名和到期时间传出去（通过全局数组）
     UPDATED_DOMAINS+=("${domain}")
@@ -508,18 +511,20 @@ main() {
             exit 1
         fi
         RELOAD_SUCCEEDED=1
-        for domain in "${UPDATED_DOMAINS[@]}"; do
-            commit_certificate "${domain}" || log "ERROR" "[${domain}] 无法提交证书事务"
-        done
         log "INFO" "✅ 服务重载成功"
-
-        # 构造成功通知
-        local update_list=""
+        local i update_list="" committed_count=0
         for i in "${!UPDATED_DOMAINS[@]}"; do
-            update_list+="${UPDATED_DOMAINS[$i]} → 到期: ${UPDATED_EXPIRY[$i]}"$'\n'
+            domain="${UPDATED_DOMAINS[$i]}"
+            if commit_certificate "${domain}"; then
+                committed_count=$((committed_count + 1))
+                update_list+="${domain} → 到期: ${UPDATED_EXPIRY[$i]}"$'\n'
+            else
+                log "ERROR" "[${domain}] 无法提交同步标记，下次重新部署"
+                failed_domains+=("${domain}")
+            fi
         done
 
-        local summary="更新: ${#UPDATED_DOMAINS[@]} 个 | 跳过: ${skipped} 个 | 失败: ${#failed_domains[@]} 个"$'\n\n'"${update_list}"
+        local summary="更新: ${committed_count} 个 | 跳过: ${skipped} 个 | 失败: ${#failed_domains[@]} 个"$'\n\n'"${update_list}"
         [[ ${#failed_domains[@]} -gt 0 ]] && summary+="失败: $(printf '%s\n' "${failed_domains[@]}")"
         local icon="✅"; [[ ${#failed_domains[@]} -gt 0 ]] && icon="⚠️"
         send_tg_msg "${icon} [INFO] [${NODE_NAME}] 证书更新汇总" "${summary}"
@@ -535,8 +540,16 @@ main() {
     [[ ${#failed_domains[@]} -eq 0 ]] || exit 1
 }
 
-trap 'log "ERROR" "脚本意外退出 (line ${LINENO})"; \
-      send_tg_msg "🚨 [FATAL] [${NODE_NAME}] cert-node-pull 意外退出" "行号: ${LINENO}"' ERR
+on_unexpected_error() {
+    local status="$1" line="$2"
+    trap - ERR
+    if (( BASH_SUBSHELL == 0 )); then
+        log "ERROR" "脚本意外退出 (line ${line}, exit ${status})" >&2 || true
+        send_tg_msg "🚨 [FATAL] [${NODE_NAME}] cert-node-pull 意外退出" "行号: ${line}" >&2 || true
+    fi
+    exit "${status}"
+}
+trap 'on_unexpected_error "$?" "$LINENO"' ERR
 
 RUN_TMP=""
 LOCK_ACQUIRED=0

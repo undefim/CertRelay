@@ -9,7 +9,7 @@
 # 权限:     chmod 750 /usr/local/bin/cert-master-sync.sh
 ################################################################################
 
-set -euo pipefail
+set -Eeuo pipefail
 IFS=$'\n\t'
 
 # ── CLI 参数 ──────────────────────────────────────────────────────────────────
@@ -534,7 +534,15 @@ main() {
     [[ ${#failed_domains[@]} -eq 0 ]] || exit 1
 }
 
-trap 'log "ERROR" "脚本意外退出 (line ${LINENO})"; \
-      send_tg_msg "🚨 [FATAL] cert-master-sync 意外退出" "行号: ${LINENO}"' ERR
+on_unexpected_error() {
+    local status="$1" line="$2"
+    trap - ERR
+    if (( BASH_SUBSHELL == 0 )); then
+        log "ERROR" "脚本意外退出 (line ${line}, exit ${status})" >&2 || true
+        send_tg_msg "🚨 [FATAL] [Master] cert-master-sync 意外退出" "行号: ${line}" >&2 || true
+    fi
+    exit "${status}"
+}
+trap 'on_unexpected_error "$?" "$LINENO"' ERR
 
 main "$@"
