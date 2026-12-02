@@ -1,3 +1,5 @@
+import asyncio
+import fcntl
 import hashlib
 import importlib
 import io
@@ -9,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.agent_release import build_agent_bundle, latest_agent_version, sign_release
-from app.live_ops import _acme_files, cleanup_bundle, extract_domain_bundle
+from app.live_ops import _acme_files, _acme_write_lock, cleanup_bundle, extract_domain_bundle
 from app.routers.node import _observed_client_ip, _render_agent_installer
 
 
@@ -119,8 +121,10 @@ def test_extract_bundle_reads_acme_files_without_mutating_config(tmp_path):
     )
     config = SimpleNamespace(db_path=tmp_path / "db", runtime_tmp_dir=tmp_path)
     settings = {"acme": {"acmeHome": str(tmp_path)}}
-    with _acme_files(config, writable=True), pytest.raises(BlockingIOError):
-        extract_domain_bundle(config, settings, "example.com")
+    with (tmp_path / "db.acme.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            extract_domain_bundle(config, settings, "example.com")
     bundle = extract_domain_bundle(config, settings, "example.com")
     try:
         assert bundle.sha256 == hashlib.sha256((actual / "fullchain.cer").read_bytes()).hexdigest()
@@ -157,3 +161,37 @@ def test_http_installer_refuses_before_host_modifications(tmp_path):
     result = subprocess.run(["bash", str(script), "--token", "test"], text=True, capture_output=True)
     assert result.returncode == 1
     assert "Master URL must use HTTPS" in result.stderr
+
+
+def test_acme_writer_waits_for_readers_without_blocking_the_loop(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.live_ops.ACME_LOCK_RETRY_SECONDS", 0.005)
+    config = SimpleNamespace(db_path=tmp_path / "db")
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def writer():
+            async with _acme_write_lock(config):
+                entered.set()
+
+        with _acme_files(config):
+            task = asyncio.create_task(writer())
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            assert not entered.is_set()
+        await asyncio.wait_for(task, 1)
+        assert entered.is_set()
+
+    asyncio.run(run())
+
+
+def test_acme_writer_reports_a_readable_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.live_ops.ACME_WRITE_LOCK_TIMEOUT_SECONDS", 0.01)
+    config = SimpleNamespace(db_path=tmp_path / "db")
+
+    async def run():
+        with _acme_files(config), pytest.raises(RuntimeError, match="Certificate files are busy"):
+            async with _acme_write_lock(config):
+                pytest.fail("Writer acquired a lock held by a reader")
+
+    asyncio.run(run())

@@ -8,7 +8,7 @@ import os
 import signal
 import shutil
 import subprocess
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,11 +35,32 @@ class DomainBundle:
     work_dir: Path
 
 
+ACME_WRITE_LOCK_TIMEOUT_SECONDS = 30
+ACME_LOCK_RETRY_SECONDS = 0.1
+
+
 @contextmanager
-def _acme_files(config: AppConfig, *, writable: bool = False):
+def _acme_files(config: AppConfig):
     with open(f"{config.db_path}.acme.lock", "a") as lock:
-        mode = fcntl.LOCK_EX if writable else fcntl.LOCK_SH
-        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+
+
+@asynccontextmanager
+async def _acme_write_lock(config: AppConfig):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ACME_WRITE_LOCK_TIMEOUT_SECONDS
+    with open(f"{config.db_path}.acme.lock", "a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise RuntimeError("Certificate files are busy. Retry the operation shortly.") from exc
+                await asyncio.sleep(min(remaining, ACME_LOCK_RETRY_SECONDS))
+            else:
+                break
         yield
 
 
@@ -97,7 +118,7 @@ async def run_domain_script(
     telegram_enabled: bool = True,
     line_logger: LogWriter | None = None,
 ) -> DomainBundle:
-    with _acme_files(config, writable=True):
+    async with _acme_write_lock(config):
         domain, settings, channel = _domain_context(db, domain_id)
         runtime_config = _write_runtime_master_config(
             config,
@@ -124,7 +145,7 @@ async def test_dns_channel_live(
     *,
     line_logger: LogWriter | None = None,
 ) -> None:
-    with _acme_files(config, writable=True):
+    async with _acme_write_lock(config):
         channel = db.query_one("SELECT * FROM dns_channels WHERE id = ?", (channel_id,))
         if channel is None:
             raise ValueError("DNS channel not found")
