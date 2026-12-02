@@ -232,7 +232,7 @@ PY
     declare -gA DOMAIN_IDS=()
     declare -gA DOMAIN_NAMES_BY_ID=()
     ALL_DOMAIN_IDS_CSV=""
-    while IFS=$'\t' read -r domain_id domain_name desired_sha _expires_at; do
+    while IFS=$'\t' read -r domain_id domain_name _rest; do
         [[ -n "${domain_name}" ]] || continue
         DOMAINS+=("${domain_name}")
         DOMAIN_IDS["${domain_name}"]="${domain_id}"
@@ -695,7 +695,8 @@ PYTHON_AGENT_VERIFY
         return 1
     fi
 
-    local backup_dir="/var/backups/cert-node-agent/$(date '+%Y%m%d_%H%M%S')"
+    local backup_dir
+    backup_dir="$(mktemp -d /var/backups/cert-node-agent/release.XXXXXX)" || return 1
     install -d -m 700 "${backup_dir}"
     cp -a /usr/local/bin/cert-node-agent.sh /usr/local/bin/cert-node-pull.sh \
         /etc/systemd/system/cert-puller.service /etc/systemd/system/cert-puller.timer \

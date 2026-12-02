@@ -173,7 +173,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 
   // Check auth
   const authHeader = (init?.headers as Record<string, string>)?.['Authorization'] || '';
-  if (!authHeader.startsWith(`Bearer ${mockAuth.token}`) && !url.includes('/auth/login') && !url.includes('/auth/status') && !url.includes('/auth/bootstrap')) {
+  if (authHeader !== `Bearer ${mockAuth.token}` && !url.includes('/auth/login') && !url.includes('/auth/status') && !url.includes('/auth/bootstrap')) {
     return createResponse({ error: 'Unauthorized' }, 401);
   }
 
@@ -195,7 +195,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         return createResponse({ error: 'Current password is required' }, 400);
       }
       if (currentPassword !== mockAuth.password) {
-        return createResponse({ error: 'Current password is incorrect' }, 401);
+        return createResponse({ error: 'Current password is incorrect' }, 400);
       }
       if (!newPassword && trimmedUsername === mockAuth.username) {
         return createResponse({ error: 'No account changes were provided' }, 400);
@@ -208,8 +208,9 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         username: trimmedUsername,
         password: typeof newPassword === 'string' && newPassword.length > 0 ? newPassword : mockAuth.password,
       };
+      mockAuth.token = `mock-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       persistMockAuth();
-      return createResponse({ username: mockAuth.username });
+      return createResponse({ username: mockAuth.username, token: mockAuth.token });
     }
 
     // Overview
