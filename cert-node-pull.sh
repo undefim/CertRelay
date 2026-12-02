@@ -283,6 +283,85 @@ prune_certificate_backups() {
     done
 }
 
+# 暂存与目标文件位于同一文件系统，确保逐文件原子替换。
+restore_certificate() {
+    local domain="$1" cert_dir transaction file
+    cert_dir="${CERT_BASE_DIR}/${domain}"
+    transaction="${cert_dir}/.deploy-pending"
+    [[ -d "${transaction}" ]] || return 0
+    for file in "${domain}.key" "${domain}.cer" cert.sha256; do
+        if [[ -f "${transaction}/old/${file}" ]]; then
+            cp -p -- "${transaction}/old/${file}" "${transaction}/restore" &&
+                mv -f -- "${transaction}/restore" "${cert_dir}/${file}" || return 1
+        else
+            rm -f -- "${cert_dir}/${file}" || return 1
+        fi
+    done
+    rm -rf -- "${transaction}"
+}
+
+stage_certificate() {
+    local domain="$1" tmp_dir="$2" sha="$3" cert_dir="$4"
+    local stage file
+    stage="$(mktemp -d "${cert_dir}/.deploy.XXXXXX")" || return 1
+    if ! (
+        mkdir "${stage}/old" || exit 1
+        for file in "${domain}.key" "${domain}.cer" cert.sha256; do
+            if [[ -e "${cert_dir}/${file}" ]]; then
+                cp -p -- "${cert_dir}/${file}" "${stage}/old/${file}" || exit 1
+            fi
+        done
+        install -m 600 "${tmp_dir}/privkey.pem" "${stage}/${domain}.key" &&
+            install -m 644 "${tmp_dir}/fullchain.pem" "${stage}/${domain}.cer" &&
+            printf '%s\n' "${sha}" > "${stage}/sha" &&
+            install -m 644 "${stage}/sha" "${stage}/cert.sha256"
+    ); then
+        rm -rf -- "${stage}"
+        return 1
+    fi
+    local transaction="${cert_dir}/.deploy-pending"
+    mv -- "${stage}" "${transaction}" || return 1
+    if ! (
+        for file in "${domain}.key" "${domain}.cer" cert.sha256; do
+            mv -f -- "${transaction}/${file}" "${cert_dir}/${file}" || exit 1
+        done
+    ); then
+        restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败: ${transaction}"
+        return 1
+    fi
+}
+
+commit_certificate() {
+    local domain="$1" cert_dir timestamp
+    cert_dir="${CERT_BASE_DIR}/${domain}"
+    # Rename the journal first so interruption while pruning cannot undo a reload.
+    local committed; committed="$(mktemp -d "${cert_dir}/.deploy-completed.XXXXXX")" || return 1
+    mv -- "${cert_dir}/.deploy-pending" "${committed}/backup" || return 1
+    local old="${committed}/backup/old"
+    if [[ -f "${old}/${domain}.key" && -f "${old}/${domain}.cer" ]]; then
+        timestamp="$(date '+%Y%m%d_%H%M%S')-${committed##*.}"
+        if ! cp -p -- "${old}/${domain}.key" "${cert_dir}/privkey.pem.bak.${timestamp}" ||
+            ! cp -p -- "${old}/${domain}.cer" "${cert_dir}/fullchain.pem.bak.${timestamp}"; then
+            log "WARN" "[${domain}] 保存证书备份失败: ${committed}"
+            return 0
+        fi
+        prune_certificate_backups "${cert_dir}" || log "WARN" "[${domain}] 清理证书备份失败"
+    fi
+    rm -rf -- "${committed}"
+}
+
+cleanup_run() {
+    local status=$?
+    if [[ ${RELOAD_SUCCEEDED} == 0 ]]; then
+        local domain
+        for domain in "${DOMAINS[@]}"; do
+            restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
+        done
+    fi
+    [[ -z "${RUN_TMP}" ]] || rm -rf -- "${RUN_TMP}"
+    return "${status}"
+}
+
 # ── 5. 处理单个域名 ───────────────────────────────────────────────────────────
 # 返回值:
 #   0 = 已更新（需要 reload）
@@ -291,12 +370,11 @@ prune_certificate_backups() {
 process_domain() {
     local domain="$1"
     local cert_dir="${CERT_BASE_DIR}/${domain}"
-    local tmp_dir="${TMP_BASE}/${domain}"
+    local tmp_dir="${RUN_TMP}/${domain}"
     local sha256_file="${cert_dir}/cert.sha256"
-    local key_file="${cert_dir}/${domain}.key"
-    local chain_file="${cert_dir}/${domain}.cer"
 
-    install -d -m 700 "${tmp_dir}"
+    restore_certificate "${domain}" || return 1
+    install -d -m 700 "${tmp_dir}" || return 1
     log "INFO" "---- 检查域名: *.${domain} ----"
 
     # 5a. 预检：拉取远程 SHA256
@@ -310,7 +388,7 @@ process_domain() {
     local remote_sha256; remote_sha256="$(tr -d '[:space:]' < "${remote_sha256_tmp}")"
 
     # 5b. 对比本地 SHA256（一致则静默跳过）
-    if [[ -f "${sha256_file}" ]]; then
+    if [[ -f "${sha256_file}" && -s "${cert_dir}/${domain}.key" && -s "${cert_dir}/${domain}.cer" ]]; then
         local local_sha256; local_sha256="$(tr -d '[:space:]' < "${sha256_file}")"
         if [[ "${remote_sha256}" == "${local_sha256}" ]]; then
             log "INFO" "[${domain}] SHA256 一致，无需更新"
@@ -342,8 +420,8 @@ process_domain() {
     # 5e. 一致性校验（公钥比对，兼容 RSA 和 ECC/ECDSA）
     # 注意: openssl pkey 不加 -noout，否则 -noout 会抑制 -pubout 的输出
     local key_pub cert_pub
-    key_pub="$(openssl pkey -pubout -in "${tmp_dir}/privkey.pem"    2>/dev/null | sha256sum | awk '{print $1}')"
-    cert_pub="$(openssl x509 -pubkey -noout -in "${tmp_dir}/fullchain.pem" 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -pubout -in "${tmp_dir}/privkey.pem" 2>/dev/null | sha256sum | awk '{print $1}')" || key_pub=""
+    cert_pub="$(openssl x509 -pubkey -noout -in "${tmp_dir}/fullchain.pem" 2>/dev/null | sha256sum | awk '{print $1}')" || cert_pub=""
     if [[ -z "${key_pub}" ]] || [[ "${key_pub}" != "${cert_pub}" ]]; then
         log "ERROR" "[${domain}] 私钥与证书公钥不匹配 (key=${key_pub:0:12}... cert=${cert_pub:0:12}...)"
         send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 证书不匹配: ${domain}" "私钥与证书公钥不匹配，已中止"
@@ -353,21 +431,11 @@ process_domain() {
 
     local cert_expiry; cert_expiry="$(openssl x509 -noout -enddate -in "${tmp_dir}/fullchain.pem" | cut -d= -f2)"
 
-    # 5f. 原子部署（备份 → 安装 → 记录 SHA256）
-    install -d -m 700 "${cert_dir}"
-
-    if [[ -f "${chain_file}" ]]; then
-        local bak; bak="$(date '+%Y%m%d_%H%M%S')"
-        cp -p "${key_file}"   "${cert_dir}/privkey.pem.bak.${bak}"   2>/dev/null || true
-        cp -p "${chain_file}" "${cert_dir}/fullchain.pem.bak.${bak}" 2>/dev/null || true
-        # 只保留最近 3 份备份
-        prune_certificate_backups "${cert_dir}" || log "WARN" "[${domain}] 清理证书备份失败"
-        log "INFO" "[${domain}] 旧证书已备份 (${bak})"
+    if ! install -d -m 700 "${cert_dir}" ||
+        ! stage_certificate "${domain}" "${tmp_dir}" "${remote_sha256}" "${cert_dir}"; then
+        log "ERROR" "[${domain}] 证书部署失败"
+        return 1
     fi
-
-    install -m 600 "${tmp_dir}/privkey.pem"   "${key_file}"
-    install -m 644 "${tmp_dir}/fullchain.pem" "${chain_file}"
-    echo "${remote_sha256}" > "${sha256_file}"; chmod 644 "${sha256_file}"
 
     cleanup_tmp "${tmp_dir}"
 
@@ -383,6 +451,7 @@ process_domain() {
 main() {
     install -m 640 /dev/null "${LOG_FILE}" 2>/dev/null || true
     install -d -m 700 "${TMP_BASE}"
+    RUN_TMP="$(mktemp -d "${TMP_BASE}/run.XXXXXX")"
 
     log "INFO" "======== [${NODE_NAME}] 开始证书拉取（共 ${#DOMAINS[@]} 个域名）========"
 
@@ -408,9 +477,9 @@ main() {
         if ! run_service_cmd "服务校验" "${SERVICE_TEST_CMD}"; then
             local test_output
             test_output="$(tail_cmd_output "${LAST_CMD_OUTPUT}")"
-            log "ERROR" "❌ 服务配置校验失败，已更新证书但服务未重载"
+            log "ERROR" "❌ 服务配置校验失败，正在恢复更新前的证书"
             send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 服务校验失败" \
-                "命令: ${SERVICE_TEST_CMD}"$'\n'"退出输出:"$'\n'"${test_output}"$'\n\n'"已更新域名: $(printf '%s\n' "${UPDATED_DOMAINS[@]}")"$'\n'"请手动检查 Nginx 配置"
+                "命令: ${SERVICE_TEST_CMD}"$'\n'"退出输出:"$'\n'"${test_output}"$'\n\n'"回滚域名: $(printf '%s\n' "${UPDATED_DOMAINS[@]}")"$'\n'"请手动检查 Nginx 配置"
             exit 1
         fi
 
@@ -422,6 +491,10 @@ main() {
                 "命令: ${SERVICE_RELOAD_CMD}"$'\n'"退出输出:"$'\n'"${reload_output}"
             exit 1
         fi
+        RELOAD_SUCCEEDED=1
+        for domain in "${UPDATED_DOMAINS[@]}"; do
+            commit_certificate "${domain}" || log "ERROR" "[${domain}] 无法提交证书事务"
+        done
         log "INFO" "✅ 服务重载成功"
 
         # 构造成功通知
@@ -448,5 +521,11 @@ main() {
 
 trap 'log "ERROR" "脚本意外退出 (line ${LINENO})"; \
       send_tg_msg "🚨 [FATAL] [${NODE_NAME}] cert-node-pull 意外退出" "行号: ${LINENO}"' ERR
+
+RUN_TMP=""
+RELOAD_SUCCEEDED=0
+trap cleanup_run EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 main "$@"
