@@ -1,6 +1,55 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+import re
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, Field
+
+
+_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])")
+_PROVIDER = re.compile(r"dns_[a-z0-9_]+")
+_CREDENTIAL_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_RESERVED_KEYS = {
+    "DOMAINS", "LOG_FILE", "STAGING_BASE", "BUNDLED_ACME_HOME", "TELEGRAM_ENABLED",
+    "RENEW_DAYS_BEFORE", "FORCE_REISSUE", "CA_HOME", "CERT_HOME", "LE_WORKING_DIR",
+    "PATH", "IFS", "ENV", "HOME", "SHELL", "CDPATH", "GLOBIGNORE", "PS4", "SHELLOPTS",
+    "TMPDIR", "TMP", "TEMP", "PYTHONPATH", "PYTHONHOME", "PERL5LIB", "PERL5OPT",
+    "RUBYOPT", "NODE_OPTIONS", "GIT_SSH_COMMAND", "CURL_HOME", "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CONFIG_HOME", "ACCOUNT_CONF_PATH", "OPENSSL",
+    "PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+}
+_RESERVED_PREFIXES = (
+    "ACME_", "WEBDAV_", "TG_", "BASH", "LD_", "DYLD_", "SSL_SYNC_", "DNS_PROVIDER",
+    "DOMAIN_DNS_", "OPENSSL_", "LE_", "LC_", "_",
+)
+
+
+def validate_domain(value: str) -> str:
+    domain = value.strip().lower().strip(".")
+    if len(domain) > 253 or not _DOMAIN.fullmatch(domain):
+        raise ValueError("Enter a valid DNS domain such as example.com")
+    return domain
+
+
+def validate_provider(value: str) -> str:
+    if not _PROVIDER.fullmatch(value):
+        raise ValueError("DNS provider must be an acme.sh plugin identifier (dns_...)")
+    return value
+
+
+def validate_credentials(values: dict[str, str]) -> dict[str, str]:
+    for key, value in values.items():
+        if (not _CREDENTIAL_KEY.fullmatch(key) or key.upper() in _RESERVED_KEYS
+                or key.upper().startswith(_RESERVED_PREFIXES)):
+            raise ValueError("DNS credential keys must be valid, non-reserved environment variable names")
+        if "\x00" in value:
+            raise ValueError("DNS credential values cannot contain NUL")
+    return values
+
+
+DomainName = Annotated[str, AfterValidator(validate_domain)]
+DnsProvider = Annotated[str, AfterValidator(validate_provider)]
+DnsCredentials = Annotated[dict[str, str], AfterValidator(validate_credentials)]
 
 
 class LoginRequest(BaseModel):
@@ -29,13 +78,13 @@ class AccountUpdateRequest(BaseModel):
 
 
 class DomainCreate(BaseModel):
-    domain: str
+    domain: DomainName
     dnsChannelId: str
     enabled: bool = True
 
 
 class DomainPatch(BaseModel):
-    domain: str | None = None
+    domain: DomainName | None = None
     dnsChannelId: str | None = None
     enabled: bool | None = None
 
@@ -47,14 +96,14 @@ class BulkDomainActionRequest(BaseModel):
 
 class DnsChannelCreate(BaseModel):
     name: str
-    provider: str
-    credentials: dict[str, str] = Field(default_factory=dict)
+    provider: DnsProvider
+    credentials: DnsCredentials = Field(default_factory=dict)
 
 
 class DnsChannelPatch(BaseModel):
     name: str | None = None
-    provider: str | None = None
-    credentials: dict[str, str] | None = None
+    provider: DnsProvider | None = None
+    credentials: DnsCredentials | None = None
 
 
 class NodeCreate(BaseModel):
@@ -110,15 +159,15 @@ class SettingsPayload(BaseModel):
 class BackupDnsChannel(BaseModel):
     id: str
     name: str
-    provider: str
-    credentials: dict[str, str] = Field(default_factory=dict)
+    provider: DnsProvider
+    credentials: DnsCredentials = Field(default_factory=dict)
     createdAt: str
     updatedAt: str
 
 
 class BackupDomain(BaseModel):
     id: str
-    domain: str
+    domain: DomainName
     enabled: bool = True
     dnsChannelId: str
     expiresAt: str | None = None

@@ -15,6 +15,7 @@ from typing import Any, Callable
 from urllib import error, request
 from uuid import uuid4
 
+from .schemas import validate_credentials, validate_domain, validate_provider
 from .config import AppConfig
 from .db import Database, loads_object, merged_settings
 from .timeutil import iso_now
@@ -321,7 +322,9 @@ def _write_runtime_master_config(
     acme_settings = settings.get("acme", {})
     webdav_settings = settings.get("webdav", {})
     telegram_settings = settings.get("telegram", {})
-    credentials = loads_object(channel.get("credentials_json"))
+    domain = validate_domain(domain)
+    provider = validate_provider(str(channel["provider"]))
+    credentials = validate_credentials(loads_object(channel.get("credentials_json")))
 
     runtime_path = config.runtime_config_dir / f"acme-master-{domain.replace('.', '_')}.conf"
     staging_base = config.runtime_tmp_dir / f"staging-{domain.replace('.', '-')}"
@@ -335,7 +338,7 @@ def _write_runtime_master_config(
 
     lines = [
         f'DOMAINS=({_shell_quote(domain)})',
-        f'DNS_PROVIDER={_shell_quote(str(channel["provider"]))}',
+        f'DNS_PROVIDER={_shell_quote(provider)}',
         f'TELEGRAM_ENABLED={_shell_quote("1" if telegram_enabled else "0")}',
         f'TG_BOT_TOKEN={_shell_quote(str(telegram_settings.get("botToken") or ""))}',
         f'TG_CHAT_ID={_shell_quote(str(telegram_settings.get("chatId") or ""))}',
@@ -350,10 +353,12 @@ def _write_runtime_master_config(
         f'ACME_ACCOUNT_EMAIL={_shell_quote(str(acme_settings.get("accountEmail") or ""))}',
     ]
     for key, value in sorted(credentials.items()):
-        lines.append(f"{key}={_shell_quote(str(value))}")
+        lines.append(f"export {key}={_shell_quote(str(value))}")
 
-    runtime_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    runtime_path.chmod(0o600)
+    fd = os.open(runtime_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write("\n".join(lines) + "\n")
     return runtime_path
 
 

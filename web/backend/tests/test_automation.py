@@ -263,3 +263,27 @@ class ConfigTests(unittest.TestCase):
                     load_config()
         with patch.dict("os.environ", {"SSL_SYNC_SECRET_KEY": "f" * 64}):
             self.assertEqual(load_config().secret_key, "f" * 64)
+
+
+class InputValidationTests(unittest.TestCase):
+    def test_domain_is_normalized_and_unsafe_names_are_rejected(self):
+        from pydantic import ValidationError
+        from app.schemas import BackupDomain, DomainCreate, DomainPatch
+
+        self.assertEqual(DomainCreate(domain=".Example.COM.", dnsChannelId="c").domain, "example.com")
+        for model in (DomainCreate, DomainPatch, BackupDomain):
+            with self.subTest(model=model), self.assertRaises(ValidationError) as caught:
+                model(domain="../../etc/example.com", id="d", dnsChannelId="c", createdAt="", updatedAt="")
+            self.assertIn("domain", [error["loc"][0] for error in caught.exception.errors()])
+
+    def test_invalid_dns_plugin_and_reserved_keys_are_rejected(self):
+        from pydantic import ValidationError
+        from app.schemas import BackupDnsChannel, DnsChannelCreate, DnsChannelPatch
+
+        for model in (DnsChannelCreate, DnsChannelPatch, BackupDnsChannel):
+            for key in ("X;Y", "PATH", "BASH_ENV", "WEBDAV_AUTH", "TG_BOT_TOKEN", "DOMAINS"):
+                with self.subTest(model=model, key=key), self.assertRaises(ValidationError) as caught:
+                    model(id="c", name="DNS", provider="dns_cf", credentials={key: "secret"}, createdAt="", updatedAt="")
+                self.assertIn("credentials", [error["loc"][0] for error in caught.exception.errors()])
+        with self.assertRaises(ValidationError):
+            DnsChannelCreate(name="DNS", provider="../dns_cf")
