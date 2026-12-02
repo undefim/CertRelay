@@ -13,7 +13,7 @@ import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { useForm, useWatch } from "react-hook-form";
 import { useI18n } from "../components/LocaleProvider";
-import { EmptyState } from "../components/Page";
+import { EmptyState, RefreshWarning } from "../components/Page";
 import { StatusBadge } from "../components/StatusBadge";
 import { Skeleton } from "../components/ui/skeleton";
 import { copyText } from "../lib/clipboard";
@@ -29,7 +29,7 @@ export function NodeDetail() {
   const [selectedDomainIds, setSelectedDomainIds] = useState<string[]>([]);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
-  const { data: node, isLoading, isError, error, refetch } = useQuery<NodeDetailResponse>({
+  const { data: node, isLoading, isError, isFetching, error, refetch } = useQuery<NodeDetailResponse>({
     queryKey: ['nodes', id],
     queryFn: () => api.get<NodeDetailResponse>(`/admin/nodes/${id}`),
     enabled: !!id,
@@ -164,7 +164,7 @@ export function NodeDetail() {
       </div>
     );
   }
-  if (isError || !node) {
+  if (!node) {
     const notFound = !id || (error instanceof ApiClientError && error.status === 404);
     return (
       <div className="mx-auto w-full max-w-[1360px] px-4 py-5 sm:px-8 sm:py-7">
@@ -281,6 +281,8 @@ export function NodeDetail() {
           </Button>
         </div>
       </div>
+
+      {isError && <RefreshWarning isFetching={isFetching} onRetry={() => void refetch()} />}
 
       <div className="grid gap-5 md:grid-cols-3">
         <Card className="md:col-span-2">

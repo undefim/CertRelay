@@ -1,4 +1,6 @@
 import { cn } from "@/lib/utils";
+import { useI18n } from "./LocaleProvider";
+import { Button } from "./ui/button";
 import { Skeleton } from "./ui/skeleton";
 import { TableCell, TableRow } from "./ui/table";
 
@@ -69,6 +71,19 @@ export function EmptyState({
       <p className="text-sm font-medium text-foreground">{title}</p>
       {hint ? <p className="max-w-sm text-sm text-muted-foreground">{hint}</p> : null}
       {action ? <div className="mt-2">{action}</div> : null}
+    </div>
+  );
+}
+
+
+export function RefreshWarning({ onRetry, isFetching }: { onRetry: () => void; isFetching: boolean }) {
+  const { t } = useI18n();
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted px-4 py-3 text-sm">
+      <p>{t("common.refreshFailed")}</p>
+      <Button size="sm" variant="outline" disabled={isFetching} onClick={onRetry}>
+        {t("common.retry")}
+      </Button>
     </div>
   );
 }

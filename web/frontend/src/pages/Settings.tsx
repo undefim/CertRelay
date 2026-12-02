@@ -13,7 +13,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { Save, Bell, HardDrive, Terminal, Languages, Download, Upload, Shield } from "lucide-react";
 import { type Language, useI18n } from "../components/LocaleProvider";
 import { useAuth } from "../components/AuthProvider";
-import { EmptyState, Page } from "../components/Page";
+import { EmptyState, Page, RefreshWarning } from "../components/Page";
 import { Skeleton } from "../components/ui/skeleton";
 
 export function Settings() {
@@ -27,7 +27,7 @@ export function Settings() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
 
-  const { data: settings, isLoading, isError, refetch } = useQuery<SettingsType>({
+  const { data: settings, isLoading, isError, isFetching, refetch } = useQuery<SettingsType>({
     queryKey: ['settings'],
     queryFn: () => api.get('/admin/settings'),
   });
@@ -99,7 +99,7 @@ export function Settings() {
   });
 
   const onSubmit = (values: SettingsType) => {
-    if (settings && !isError) updateMutation.mutate(values);
+    if (settings) updateMutation.mutate(values);
   };
 
   const downloadBackup = async () => {
@@ -176,7 +176,7 @@ export function Settings() {
     );
   }
 
-  if (isError || !settings) {
+  if (!settings) {
     return (
       <Page title={t("settings.title")} className="max-w-3xl">
         <EmptyState
@@ -207,6 +207,7 @@ export function Settings() {
 
   return (
     <Page title={t("settings.title")} className="max-w-3xl">
+      {isError && <RefreshWarning isFetching={isFetching} onRetry={() => void refetch()} />}
 
       <Card>
         <CardHeader>
