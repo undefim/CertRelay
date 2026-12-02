@@ -174,7 +174,7 @@ PYTHONPATH=web/backend python3 -m app.agent_release \
   --signing-key agent-signing-private.pem --output-dir /tmp/ssl-sync-agent-release
 ```
 
-将生成的 `public.pem` 和 `manifest.sig` 放入 Master 的 `config/agent-signing/`。HTTPS 安装脚本会将公钥固定到节点的 `/etc/ssl-sync-agent.pub`。已有节点可从可信渠道安装相同公钥。后续版本继续使用同一私钥签名，只发布公钥和签名。
+将生成的 `public.pem` 和 `manifest.sig` 放入 Master 的 `config/agent-signing/`。HTTPS 安装脚本会将公钥固定到节点的 `/etc/ssl-sync-agent.pub`。已有节点可从可信渠道安装相同公钥。后续版本继续使用同一私钥签名。请保留输出目录中的 `manifest.json`，签名时会检查节点文件修改后是否递增版本。使用全新输出目录时，可用 `--check-against /path/to/previous/manifest.json` 验证后再签名。只需向 Master 发布公钥和签名。
 
 ## 本地开发
 

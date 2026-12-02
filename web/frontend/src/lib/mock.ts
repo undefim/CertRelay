@@ -1,7 +1,7 @@
 /* eslint-disable no-useless-escape */
 import type { CertNode, DnsChannel, Domain, Job, Settings, SystemEvent, NodeAssignment, NodeDetailResponse } from "../types/api";
 
-const LATEST_AGENT_VERSION = "2026.08.15.1";
+const LATEST_AGENT_VERSION = "2026.12.02.3";
 
 // In-memory Mock Store
 let domains: Domain[] = [

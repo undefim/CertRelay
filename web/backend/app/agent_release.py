@@ -70,6 +70,21 @@ def _release_contents() -> tuple[bytes, dict[str, bytes]]:
     return manifest, payloads
 
 
+def verify_release_version(previous: bytes, current: bytes) -> None:
+    prior = json.loads(previous)
+    release = json.loads(current)
+    prior_version = _version_key(prior["version"])
+    current_version = _version_key(release["version"])
+    if current_version < prior_version:
+        raise ValueError("Agent release version cannot go backwards")
+    if prior["files"] != release["files"] and current_version == prior_version:
+        raise ValueError("Bump AGENT_VERSION before releasing changed node files")
+
+
+def release_manifest() -> bytes:
+    return _release_contents()[0]
+
+
 def verify_agent_signature(signing_dir: Path, manifest: bytes) -> bytes:
     public_key = signing_dir / "public.pem"
     signature_path = signing_dir / "manifest.sig"
@@ -110,6 +125,9 @@ def sign_release(private_key: Path, output_dir: Path) -> None:
         work = Path(work_dir)
         source = work / "manifest.json"
         source.write_bytes(manifest)
+        previous = output_dir / "manifest.json"
+        if previous.is_file():
+            verify_release_version(previous.read_bytes(), manifest)
         subprocess.run(
             ["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(work / "public.pem")],
             check=True,
@@ -122,6 +140,7 @@ def sign_release(private_key: Path, output_dir: Path) -> None:
         verify_agent_signature(work, manifest)
         (work / "public.pem").replace(output_dir / "public.pem")
         (work / "manifest.sig").replace(output_dir / "manifest.sig")
+        source.replace(output_dir / "manifest.json")
 
 
 def _version_key(version: str | None) -> tuple[int, ...]:
@@ -137,8 +156,14 @@ def _add_bytes(archive: tarfile.TarFile, name: str, payload: bytes, mode: int) -
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Sign the bundled node-agent release on a trusted host.")
-    parser.add_argument("--signing-key", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="Check or sign a node-agent release on a trusted host.")
+    parser.add_argument("--check-against", type=Path, help="Manifest of the most recent published release")
+    parser.add_argument("--signing-key", type=Path)
+    parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
-    sign_release(args.signing_key, args.output_dir)
+    if (args.signing_key is None) != (args.output_dir is None) or not (args.check_against or args.signing_key):
+        parser.error("Provide --check-against, or provide both --signing-key and --output-dir")
+    if args.check_against:
+        verify_release_version(args.check_against.read_bytes(), release_manifest())
+    if args.signing_key:
+        sign_release(args.signing_key, args.output_dir)

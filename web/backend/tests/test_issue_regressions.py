@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import importlib
 import io
+import json
 import os
 import subprocess
 import tarfile
@@ -12,7 +13,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.agent_release import build_agent_bundle, latest_agent_version, sign_release
+from app.agent_release import (
+    agent_update_available, build_agent_bundle, latest_agent_version, release_manifest, sign_release, verify_release_version,
+)
 from app.live_ops import _acme_files, _acme_write_lock, cleanup_bundle, extract_domain_bundle
 from app.routers.node import _observed_client_ip, _render_agent_installer
 from app.timeutil import iso_now
@@ -155,7 +158,7 @@ def test_agent_release_rejects_missing_and_modified_signatures(tmp_path):
         build_agent_bundle(signing_dir)
     subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)], check=True)
     sign_release(private_key, signing_dir)
-    assert sorted(path.name for path in signing_dir.iterdir()) == ["manifest.sig", "public.pem"]
+    assert sorted(path.name for path in signing_dir.iterdir()) == ["manifest.json", "manifest.sig", "public.pem"]
     payload = build_agent_bundle(signing_dir)
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
         assert "manifest.sig" in archive.getnames()
@@ -280,3 +283,14 @@ def test_installer_preserves_local_settings_and_uses_explicit_master_url(tmp_pat
          "_", str(config)], text=True,
     )
     assert result.splitlines() == ["https://new.example.com", "old-token", "fixture-chat", "custom nginx -t", "0"]
+
+
+def test_changed_node_assets_require_a_new_release_version():
+    current = release_manifest()
+    prior = json.loads(current)
+    prior["files"]["cert-node-pull.sh"]["sha256"] = "old hash"
+    with pytest.raises(ValueError, match="Bump AGENT_VERSION"):
+        verify_release_version(json.dumps(prior).encode(), current)
+    prior["version"] = "2026.12.02.2"
+    verify_release_version(json.dumps(prior).encode(), current)
+    assert agent_update_available(prior["version"])
