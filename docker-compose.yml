@@ -6,7 +6,7 @@ services:
     container_name: ssl-sync-master
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       SSL_SYNC_SECRET_KEY: "${SSL_SYNC_SECRET_KEY:?set SSL_SYNC_SECRET_KEY using openssl rand -hex 32}"
       SSL_SYNC_ADMIN_USERNAME: "${SSL_SYNC_ADMIN_USERNAME:-admin}"

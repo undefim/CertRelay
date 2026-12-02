@@ -67,6 +67,14 @@ if [[ ( -z "${WEBDAV_URL}" || -z "${WEBDAV_AUTH}" ) && ( -z "${MASTER_URL}" || -
     exit 1
 fi
 
+if [[ -n "${MASTER_URL}" && -n "${NODE_TOKEN}" ]]; then
+    case "${MASTER_URL}" in
+        https://?*) ;;
+        http://?*) [[ "${ALLOW_INSECURE:-0}" == 1 ]] || { echo "[FATAL] Master URL 必须使用 HTTPS" >&2; exit 1; } ;;
+        *) echo "[FATAL] Master URL 无效" >&2; exit 1 ;;
+    esac
+fi
+
 MASTER_URL="${MASTER_URL%/}"
 MASTER_CERT_API_BASE="${MASTER_URL}/api/node/v1/certificates"
 
@@ -200,13 +208,29 @@ fetch_bundle_via_master() {
     local http_code
     http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
         curl -q --config - --connect-timeout 10 -sS -o "${bundle_path}" -w "%{http_code}" \
-        --max-time 120 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
+        --max-time 120 --max-filesize 1048576 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
         "${MASTER_CERT_API_BASE}/${domain}/bundle")" || return 1
     if [[ "${http_code}" != "200" ]]; then
         log "ERROR" "❌ 通过 Master API 获取证书包失败 (HTTP ${http_code}): ${domain}"
         return 1
     fi
-    if ! tar -xzf "${bundle_path}" -C "${tmp_dir}"; then
+    if ! python3 - "${bundle_path}" "${tmp_dir}" <<'PYTHON_CERT_BUNDLE'
+import sys
+import tarfile
+from pathlib import Path
+
+allowed = {"fullchain.pem", "privkey.pem", "cert.sha256"}
+seen = set()
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    for member in archive:
+        if member.name not in allowed or member.name in seen or not member.isfile() or member.size > 1024 * 1024:
+            raise SystemExit("invalid certificate bundle")
+        path = Path(sys.argv[2]) / member.name
+        with path.open("xb") as stream:
+            stream.write(archive.extractfile(member).read())
+        seen.add(member.name)
+PYTHON_CERT_BUNDLE
+    then
         log "ERROR" "❌ Master 证书包解压失败: ${domain}"
         return 1
     fi
@@ -307,7 +331,7 @@ stage_certificate() {
     local transaction="${cert_dir}/.deploy-pending"
     mv -- "${stage}" "${transaction}" || return 1
     if ! (
-        for file in "${domain}.key" "${domain}.cer" cert.sha256; do
+        for file in "${domain}.key" "${domain}.cer"; do
             mv -f -- "${transaction}/${file}" "${cert_dir}/${file}" || exit 1
         done
     ); then

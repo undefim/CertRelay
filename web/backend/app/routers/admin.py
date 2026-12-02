@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response, StreamingResponse
 
-from ..agent_release import agent_update_available, latest_agent_version, supports_self_update
+from ..agent_release import agent_update_available, build_agent_bundle, latest_agent_version, supports_self_update
 from ..config import AppConfig
 from ..db import Database, dumps, loads_object, merged_settings
 from ..deps import get_db, get_event_hub
@@ -564,10 +564,11 @@ async def delete_node_domain_certs(
 @router.post("/nodes/{node_id}/upgrade-agent")
 async def upgrade_node_agent(
     node_id: str,
+    request: Request,
     db: Database = Depends(get_db),
     event_hub: EventHub = Depends(get_event_hub),
 ) -> dict[str, Any]:
-    return _queue_node_upgrade(db, event_hub, node_id)
+    return _queue_node_upgrade(db, event_hub, node_id, request.app.state.config)
 
 
 @router.get("/jobs")
@@ -1014,7 +1015,7 @@ def _queue_node_command(
     return get_job(db, job["id"])
 
 
-def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str) -> dict[str, Any]:
+def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str, config: AppConfig) -> dict[str, Any]:
     node_row = db.query_one("SELECT * FROM nodes WHERE id = ?", (node_id,))
     if node_row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "Node not found"})
@@ -1033,6 +1034,11 @@ def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str) -> dict
             status_code=status.HTTP_409_CONFLICT,
             detail={"error": "This node agent is too old for one-click upgrades and requires one manual bootstrap update."},
         )
+
+    try:
+        build_agent_bundle(config.runtime_config_dir / "agent-signing")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
 
     pending = db.query_one(
         "SELECT id FROM node_commands WHERE node_id = ? AND type = 'upgrade_agent' AND status = 'pending' LIMIT 1",

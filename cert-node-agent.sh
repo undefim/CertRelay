@@ -16,7 +16,8 @@ CONFIG_FILE="/etc/default/cert-node"
 PULL_SCRIPT="/usr/local/bin/cert-node-pull.sh"
 TMP_ROOT="/tmp/ssl-node-agent"
 NODE_API_BASE_SUFFIX="/api/node/v1"
-AGENT_VERSION="2026.08.15.1"
+AGENT_VERSION="2026.12.02.1"
+PINNED_SIGNING_KEY="/etc/ssl-sync-agent.pub"
 
 usage() {
     cat >&2 <<'EOF'
@@ -101,6 +102,12 @@ if [[ -z "${MASTER_URL}" || -z "${NODE_TOKEN}" ]]; then
     log "INFO" "未检测到 MASTER_URL/NODE_TOKEN，退回传统 WebDAV 模式"
     exec "${PULL_SCRIPT}" --config "${CONFIG_FILE}"
 fi
+
+case "${MASTER_URL}" in
+    https://?*) ;;
+    http://?*) [[ "${ALLOW_INSECURE:-0}" == 1 ]] || { log "ERROR" "Master URL 必须使用 HTTPS"; exit 1; } ;;
+    *) log "ERROR" "Master URL 无效"; exit 1 ;;
+esac
 
 MASTER_URL="${MASTER_URL%/}"
 NODE_API_BASE="${MASTER_URL}${NODE_API_BASE_SUFFIX}"
@@ -251,6 +258,7 @@ write_runtime_config_for_domains() {
         done
         printf ")\n"
         printf "MASTER_URL=%s\n" "$(shell_quote "${MASTER_URL}")"
+        printf "ALLOW_INSECURE=%s\n" "$(shell_quote "${ALLOW_INSECURE:-0}")"
         printf "NODE_TOKEN=%s\n" "$(shell_quote "${NODE_TOKEN}")"
         printf "CERT_BASE_DIR=%s\n" "$(shell_quote "${CERT_BASE_DIR}")"
         printf "TMP_BASE=%s\n" "$(shell_quote "${TMP_BASE}")"
@@ -545,7 +553,7 @@ process_upgrade_command() {
     log "INFO" "开始升级 Node Agent: ${AGENT_VERSION} -> ${target_version:-latest}"
     http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
         curl -q --config - --connect-timeout 10 -sS -o "${bundle_file}" -w "%{http_code}" \
-        --max-time 120 --retry 3 --retry-max-time 120 --retry-delay 3 --retry-connrefused \
+        --max-time 120 --max-filesize 1048576 --retry 3 --retry-max-time 120 --retry-delay 3 --retry-connrefused \
         "${NODE_API_BASE}/agent/bundle")" || curl_status=$?
     if [[ ${curl_status} -ne 0 || "${http_code}" != "200" ]]; then
         local error="Agent upgrade bundle download failed (curl ${curl_status}, HTTP ${http_code:-000})."
@@ -554,36 +562,51 @@ process_upgrade_command() {
         return 1
     fi
 
-    if ! tar -xzf "${bundle_file}" -C "${upgrade_dir}"; then
-        local error="Agent upgrade bundle extraction failed."
-        log "ERROR" "${error}"
+    if [[ ! -s "${PINNED_SIGNING_KEY}" ]]; then
+        local error="No pinned release signing key. Install the trusted public key before upgrading."
         ack_command_single "${command_id}" "failed" "${error}"
         return 1
     fi
-
-    if ! actual_version="$(python3 - "${upgrade_dir}" "${target_version}" <<'PY'
-import hashlib, json, sys
+    if ! actual_version="$(python3 - "${upgrade_dir}" "${target_version}" "${PINNED_SIGNING_KEY}" <<'PYTHON_AGENT_VERIFY'
+import hashlib
+import json
+import subprocess
+import sys
+import tarfile
 from pathlib import Path
 
-root = Path(sys.argv[1])
-expected_version = sys.argv[2]
-manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-version = str(manifest.get("version") or "")
-if not version or (expected_version and version != expected_version):
-    raise SystemExit("upgrade version mismatch")
-files = manifest.get("files") or {}
+root, expected_version, public_key = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 required = {"cert-node-agent.sh", "cert-node-pull.sh", "cert-puller.service", "cert-puller.timer"}
-if set(files) != required:
-    raise SystemExit("upgrade manifest file list mismatch")
-for name, metadata in files.items():
-    path = root / name
-    if not path.is_file():
-        raise SystemExit(f"missing upgrade file: {name}")
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
-    if actual != str((metadata or {}).get("sha256") or ""):
-        raise SystemExit(f"checksum mismatch: {name}")
-print(version)
-PY
+names = required | {"manifest.json", "manifest.sig"}
+with tarfile.open(root / "agent-bundle.tar.gz", "r:gz") as archive:
+    contents = {}
+    for member in archive:
+        if member.name not in names or member.name in contents or not member.isfile() or member.size > 1024 * 1024:
+            raise SystemExit("invalid upgrade archive content")
+        contents[member.name] = archive.extractfile(member).read()
+    if set(contents) != names or len(contents["manifest.sig"]) != 64:
+        raise SystemExit("incomplete upgrade bundle")
+    for name in ("manifest.json", "manifest.sig"):
+        (root / name).write_bytes(contents[name])
+    subprocess.run(
+        ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", public_key, "-rawin",
+         "-in", str(root / "manifest.json"), "-sigfile", str(root / "manifest.sig")],
+        check=True, stdout=subprocess.DEVNULL, timeout=10,
+    )
+    manifest = json.loads(contents["manifest.json"])
+    version = manifest.get("version")
+    if not version or version != expected_version:
+        raise SystemExit("upgrade version mismatch")
+    files = manifest.get("files") or {}
+    if set(files) != required:
+        raise SystemExit("upgrade manifest file list mismatch")
+    for name in required:
+        if hashlib.sha256(contents[name]).hexdigest() != files[name]["sha256"]:
+            raise SystemExit(f"checksum mismatch: {name}")
+    for name in required:
+        (root / name).write_bytes(contents[name])
+    print(version)
+PYTHON_AGENT_VERIFY
 )"; then
         local error="Agent upgrade bundle verification failed."
         log "ERROR" "${error}"

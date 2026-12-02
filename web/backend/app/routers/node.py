@@ -37,7 +37,9 @@ async def download_agent_script(request: Request, db: Database = Depends(get_db)
     pull_script = (asset_dir / "cert-node-pull.sh").read_text(encoding="utf-8")
     service_unit = (asset_dir / "cert-puller.service").read_text(encoding="utf-8")
     timer_unit = (asset_dir / "cert-puller.timer").read_text(encoding="utf-8")
-    content = _render_agent_installer(master_url, agent_script, pull_script, service_unit, timer_unit)
+    key_path = request.app.state.config.runtime_config_dir / "agent-signing" / "public.pem"
+    public_key = key_path.read_text(encoding="ascii") if key_path.is_file() else ""
+    content = _render_agent_installer(master_url, agent_script, pull_script, service_unit, timer_unit, public_key)
     return PlainTextResponse(content, media_type="text/x-shellscript; charset=utf-8")
 
 
@@ -81,10 +83,14 @@ async def heartbeat(
 
 
 @router.get("/agent/bundle")
-async def agent_bundle(_node: dict[str, Any] = Depends(require_node)) -> Response:
+async def agent_bundle(request: Request, _node: dict[str, Any] = Depends(require_node)) -> Response:
     version = latest_agent_version()
+    try:
+        payload = await asyncio.to_thread(build_agent_bundle, request.app.state.config.runtime_config_dir / "agent-signing")
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail={"error": str(exc)}) from exc
     return Response(
-        content=build_agent_bundle(),
+        content=payload,
         media_type="application/gzip",
         headers={"Content-Disposition": f'attachment; filename="cert-node-agent-{version}.tar.gz"'},
     )
@@ -373,8 +379,10 @@ def _render_agent_installer(
     pull_script: str,
     service_unit: str,
     timer_unit: str,
+    public_key: str = "",
 ) -> str:
     master_url_literal = _shell_quote(master_url)
+    public_key_literal = _shell_quote(public_key)
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
@@ -383,9 +391,12 @@ MASTER_URL={master_url_literal}
 CERT_DIR="/etc/ssl/certs/acme"
 CONFIG_FILE="/etc/default/cert-node"
 PRESERVE_CONFIG=0
+ALLOW_INSECURE=0
+AGENT_PUBLIC_KEY={public_key_literal}
+umask 077
 
 usage() {{
-    echo "Usage: bash -s -- --token <node-token> [--master-url <url>] [--cert-dir <path>] [--preserve-config]" >&2
+    echo "Usage: bash -s -- --token <node-token> [--master-url <url>] [--cert-dir <path>] [--preserve-config] [--allow-insecure]" >&2
 }}
 
 while [[ $# -gt 0 ]]; do
@@ -406,6 +417,10 @@ while [[ $# -gt 0 ]]; do
             PRESERVE_CONFIG=1
             shift
             ;;
+        --allow-insecure)
+            ALLOW_INSECURE=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -417,6 +432,24 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${{PRESERVE_CONFIG}}" == 1 && -f "${{CONFIG_FILE}}" ]]; then
+    MASTER_URL="$(bash -c 'source "$1"; printf %s "${{MASTER_URL:-}}"' _ "${{CONFIG_FILE}}")"
+    CERT_DIR="$(bash -c 'source "$1"; printf %s "${{CERT_BASE_DIR:-/etc/ssl/certs/acme}}"' _ "${{CONFIG_FILE}}")"
+fi
+case "${{MASTER_URL}}" in
+    https://?*) ;;
+    http://?*)
+        if [[ "${{ALLOW_INSECURE}}" != 1 ]]; then
+            echo "Master URL must use HTTPS. For local testing, pass --allow-insecure explicitly." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Master URL must be an HTTPS URL." >&2
+        exit 1
+        ;;
+esac
 
 if [[ ${{EUID}} -ne 0 ]]; then
     echo "Please run this installer as root." >&2
@@ -431,10 +464,16 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl openssl python3 tar
+apt-get install -y -qq curl openssl python3 tar util-linux
 
 mkdir -p /usr/local/bin /etc/default /etc/systemd/system /var/log
 install -d -m 700 "${{CERT_DIR}}"
+if [[ -n "${{AGENT_PUBLIC_KEY}}" && "${{MASTER_URL}}" == https://* && ! -e /etc/ssl-sync-agent.pub ]]; then
+    public_key_tmp="$(mktemp /etc/.ssl-sync-agent.pub.XXXXXX)"
+    printf '%s\n' "${{AGENT_PUBLIC_KEY}}" > "${{public_key_tmp}}"
+    openssl pkey -pubin -in "${{public_key_tmp}}" -noout
+    mv -f "${{public_key_tmp}}" /etc/ssl-sync-agent.pub
+fi
 
 cat > /usr/local/bin/cert-node-agent.sh <<'EOF_SSL_SYNC_NODE_AGENT'
 {agent_script.rstrip()}
@@ -459,25 +498,29 @@ if [[ -f "${{CONFIG_FILE}}" ]]; then
 fi
 
 if [[ "${{PRESERVE_CONFIG}}" != "1" || ! -f "${{CONFIG_FILE}}" ]]; then
-cat > "${{CONFIG_FILE}}" <<EOF_SSL_SYNC_NODE_CONFIG
-MASTER_URL='${{MASTER_URL}}'
-NODE_TOKEN='${{TOKEN}}'
-CERT_BASE_DIR='${{CERT_DIR}}'
+{{
+printf 'MASTER_URL=%q\nNODE_TOKEN=%q\nCERT_BASE_DIR=%q\nALLOW_INSECURE=%q\n' \
+    "${{MASTER_URL}}" "${{TOKEN}}" "${{CERT_DIR}}" "${{ALLOW_INSECURE}}"
+cat <<'EOF_SSL_SYNC_NODE_CONFIG'
 TMP_BASE='/tmp/ssl_update'
 TG_BOT_TOKEN=''
 TG_CHAT_ID=''
 SERVICE_TEST_CMD='nginx -t'
 SERVICE_RELOAD_CMD='systemctl reload nginx'
 LOG_FILE='/var/log/cert-node-pull.log'
-NODE_NAME='$(hostname -s)'
+NODE_NAME=''
 NODE_IP=''
 NODE_IP_DETECT_URL='https://api.ipify.org'
 DOMAINS=()
 WEBDAV_URL=''
 WEBDAV_AUTH=''
 EOF_SSL_SYNC_NODE_CONFIG
+}} > "${{CONFIG_FILE}}"
 chmod 600 "${{CONFIG_FILE}}"
 else
+    if [[ "${{ALLOW_INSECURE}}" == 1 ]]; then
+        printf '\nALLOW_INSECURE=1\n' >> "${{CONFIG_FILE}}"
+    fi
     echo "[INFO] Existing node config preserved: ${{CONFIG_FILE}}"
 fi
 
