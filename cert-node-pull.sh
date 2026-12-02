@@ -260,6 +260,29 @@ cleanup_tmp() {
         rm -f "${tmp_dir}"/*.pem "${tmp_dir}"/*.sha256 2>/dev/null || true
 }
 
+prune_certificate_backups() {
+    local cert_dir="$1" chain timestamp
+    local LC_ALL=C
+    local chains=("${cert_dir}"/fullchain.pem.bak.*)
+    local kept=0 index
+    for ((index=${#chains[@]}-1; index>=0; index--)); do
+        chain="${chains[index]}"
+        [[ -f "${chain}" ]] || continue
+        timestamp="${chain##*.bak.}"
+        if [[ -f "${cert_dir}/privkey.pem.bak.${timestamp}" && ${kept} -lt 3 ]]; then
+            kept=$((kept + 1))
+        else
+            rm -f -- "${chain}" "${cert_dir}/privkey.pem.bak.${timestamp}" || return 1
+        fi
+    done
+    local key
+    for key in "${cert_dir}"/privkey.pem.bak.*; do
+        [[ -f "${key}" ]] || continue
+        timestamp="${key##*.bak.}"
+        [[ -f "${cert_dir}/fullchain.pem.bak.${timestamp}" ]] || rm -f -- "${key}" || return 1
+    done
+}
+
 # ── 5. 处理单个域名 ───────────────────────────────────────────────────────────
 # 返回值:
 #   0 = 已更新（需要 reload）
@@ -338,7 +361,7 @@ process_domain() {
         cp -p "${key_file}"   "${cert_dir}/privkey.pem.bak.${bak}"   2>/dev/null || true
         cp -p "${chain_file}" "${cert_dir}/fullchain.pem.bak.${bak}" 2>/dev/null || true
         # 只保留最近 3 份备份
-        find "${cert_dir}" -name "*.bak.*" | sort | head -n -6 | xargs rm -f 2>/dev/null || true
+        prune_certificate_backups "${cert_dir}" || log "WARN" "[${domain}] 清理证书备份失败"
         log "INFO" "[${domain}] 旧证书已备份 (${bak})"
     fi
 
