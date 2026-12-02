@@ -450,7 +450,7 @@ process_domain() {
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 main() {
-    install -m 640 /dev/null "${LOG_FILE}" 2>/dev/null || true
+    (umask 027; : >> "${LOG_FILE}")
     install -d -m 700 "${CERT_BASE_DIR}" "${TMP_BASE}"
     local lock_fd
     exec {lock_fd}>"${CERT_BASE_DIR}/.cert-sync.lock"

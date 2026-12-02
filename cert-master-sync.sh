@@ -492,7 +492,7 @@ SHA256: ${cert_sha256}
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 main() {
-    install -m 640 /dev/null "${LOG_FILE}" 2>/dev/null || true
+    (umask 027; : >> "${LOG_FILE}")
     pre_check
 
     local updated_domains=()

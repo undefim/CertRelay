@@ -483,7 +483,7 @@ else
     echo "[INFO] Existing node config preserved: ${{CONFIG_FILE}}"
 fi
 
-install -m 640 /dev/null /var/log/cert-node-pull.log
+(umask 027; : >> /var/log/cert-node-pull.log)
 systemctl daemon-reload
 systemctl enable --now cert-puller.timer
 
