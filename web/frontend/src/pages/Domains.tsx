@@ -114,28 +114,22 @@ export function Domains() {
   const bulkActionMutation = useMutation({
     mutationFn: async ({ ids, action }: { ids: string[]; action: 'issue' | 'renew' | 'sync' | 'enable' | 'disable' | 'delete' }) => {
       if (action === 'issue' || action === 'renew' || action === 'sync') {
-        await api.post('/admin/domains/bulk-action', { ids, action });
-        return;
+        const job = await api.post<{ status: string; error?: string }>('/admin/domains/bulk-action', { ids, action });
+        if (job.status === 'failed') throw new Error(job.error || t("domains.bulkActionFailed"));
+        return { succeeded: ids, failed: 0 };
       }
-      for (const id of ids) {
-        if (action === 'enable' || action === 'disable') {
-          await api.patch(`/admin/domains/${id}`, { enabled: action === 'enable' });
-          continue;
-        }
-        if (action === 'delete') {
-          await api.delete(`/admin/domains/${id}`);
-          continue;
-        }
-        await api.post(`/admin/domains/${id}/${action}`);
-      }
+      const results = await Promise.allSettled(ids.map((id) => action === 'delete'
+        ? api.delete(`/admin/domains/${id}`)
+        : api.patch(`/admin/domains/${id}`, { enabled: action === 'enable' })));
+      const succeeded = ids.filter((_, index) => results[index].status === 'fulfilled');
+      return { succeeded, failed: ids.length - succeeded.length };
     },
-    onSuccess: (_, { action, ids }) => {
-      queryClient.invalidateQueries({ queryKey: ['domains'] });
-      queryClient.invalidateQueries({ queryKey: ['overview'] });
-      queryClient.invalidateQueries({ queryKey: ['jobs'] });
-      setSelectedIds([]);
+    onSuccess: ({ succeeded, failed }, { action, ids }) => {
+      setSelectedIds((current) => current.filter((id) => !succeeded.includes(id)));
       setBulkDeleteOpen(false);
-      if (action === 'enable' || action === 'disable') {
+      if (failed) {
+        toast.error(t("domains.bulkResult", { succeeded: succeeded.length, failed }));
+      } else if (action === 'enable' || action === 'disable') {
         toast.success(t("domains.bulkStatusUpdated", { count: ids.length }));
       } else if (action === 'delete') {
         toast.success(t("domains.bulkDeleted", { count: ids.length }));
@@ -143,13 +137,10 @@ export function Domains() {
         toast.success(t("domains.bulkStartedAction", { count: ids.length, action: jobTypeLabel(action) }));
       }
     },
-    onError: (err: unknown, { action }) => {
-      if (action === 'delete') {
-        toast.error((err as Error).message || t("domains.bulkDeleteFailed"));
-      } else {
-        toast.error((err as Error).message || t("domains.bulkActionFailed"));
-      }
-    }
+    onError: (err: unknown) => toast.error((err as Error).message || t("domains.bulkActionFailed")),
+    onSettled: async () => {
+      await Promise.all(['domains', 'overview', 'jobs'].map((key) => queryClient.invalidateQueries({ queryKey: [key] })));
+    },
   });
 
   const filteredDomains = useMemo(() => {
