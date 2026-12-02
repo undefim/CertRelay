@@ -641,7 +641,7 @@ process_upgrade_command() {
         ack_command_single "${command_id}" "failed" "${error}"
         return 1
     fi
-    if ! actual_version="$(python3 - "${upgrade_dir}" "${target_version}" "${PINNED_SIGNING_KEY}" <<'PYTHON_AGENT_VERIFY'
+    if ! actual_version="$(python3 - "${upgrade_dir}" "${target_version}" "${PINNED_SIGNING_KEY}" "${AGENT_VERSION}" <<'PYTHON_AGENT_VERIFY'
 import hashlib
 import json
 import subprocess
@@ -649,7 +649,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-root, expected_version, public_key = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+root, expected_version, public_key, installed_version = Path(sys.argv[1]), *sys.argv[2:]
 required = {"cert-node-agent.sh", "cert-node-pull.sh", "cert-puller.service", "cert-puller.timer"}
 names = required | {"manifest.json", "manifest.sig"}
 with tarfile.open(root / "agent-bundle.tar.gz", "r:gz") as archive:
@@ -671,6 +671,8 @@ with tarfile.open(root / "agent-bundle.tar.gz", "r:gz") as archive:
     version = manifest.get("version")
     if not version or version != expected_version:
         raise SystemExit("upgrade version mismatch")
+    if tuple(map(int, version.split("."))) <= tuple(map(int, installed_version.split("."))):
+        raise SystemExit("upgrade must advance the installed version")
     files = manifest.get("files") or {}
     if set(files) != required:
         raise SystemExit("upgrade manifest file list mismatch")

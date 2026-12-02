@@ -14,10 +14,7 @@
 6. Node 端通过 API 模式注册、轮询命令、拉取证书并部署
 7. 执行结果回传 Master，统一写入任务日志并可由 Master 发送 Telegram
 
-说明：
-
-- Node 拉取证书时默认优先使用 WebDAV
-- 如果 WebDAV 不可用、配置为空，或单次下载失败，会自动回退到 Master API 直连拉取证书包
+受管节点通过 Master API 拉取已分配的证书。独立脚本模式使用本机配置的 WebDAV 只读账号。
 
 ## 2. 前端实现重点
 
@@ -74,9 +71,9 @@ Node 端由两层脚本组成：
   - 负责心跳、拉 assignments、轮询 commands、ACK 执行结果
 - `cert-node-pull.sh`
   - 负责真实下载证书、校验、部署、服务校验、重载
-  - 下载策略为 WebDAV 优先，Master API 回退
+  - 受管模式使用 Master API，独立模式使用 WebDAV
 
-当前采用 `systemd timer` 每 2 分钟轮询一次的近实时模式，不是服务端主动推送。
+节点使用 `systemd timer` 轮询。每次同步完成约 2 分钟后，服务会再次运行。
 
 ## 5. Telegram 行为
 
@@ -102,11 +99,11 @@ Node 端由两层脚本组成：
 
 ```bash
 cd web/frontend
-npm run lint
-npm run build
+npm run check
 
+cd ../backend
+python -m pytest
 cd ../..
-python3 -m compileall web/backend/app
 bash -n cert-master-sync.sh
 bash -n cert-node-agent.sh
 bash -n cert-node-pull.sh
@@ -125,4 +122,3 @@ bash -n install.sh
 
 - 暂无完整自动化端到端测试
 - Node 命令执行依赖 timer 轮询，不是秒级即时推送
-- 前端构建目前有 Vite chunk size 提示，但不影响运行
