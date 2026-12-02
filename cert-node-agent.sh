@@ -133,9 +133,13 @@ shell_quote() {
     printf "'%s'" "${value}"
 }
 
-if [[ -z "${MASTER_URL}" || -z "${NODE_TOKEN}" ]]; then
-    log "INFO" "未检测到 MASTER_URL/NODE_TOKEN，退回传统 WebDAV 模式"
+if [[ -z "${NODE_TOKEN}" ]]; then
+    log "INFO" "未配置节点令牌，使用传统独立拉取配置"
     exec "${PULL_SCRIPT}" --config "${CONFIG_FILE}"
+fi
+if [[ -z "${MASTER_URL}" ]]; then
+    log "ERROR" "已配置节点令牌，请同时设置 MASTER_URL"
+    exit 1
 fi
 
 case "${MASTER_URL}" in

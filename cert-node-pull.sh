@@ -62,8 +62,12 @@ if [[ ${#DOMAINS[@]} -eq 0 ]]; then
     exit 1
 fi
 
-if [[ ( -z "${WEBDAV_URL}" || -z "${WEBDAV_AUTH}" ) && ( -z "${MASTER_URL}" || -z "${NODE_TOKEN}" ) ]]; then
-    echo "[FATAL] 未配置可用的证书拉取来源（需要 WebDAV 或 Master API）" >&2
+if [[ -n "${NODE_TOKEN}" && -z "${MASTER_URL}" ]]; then
+    echo "[FATAL] 已配置节点令牌，请同时设置 MASTER_URL" >&2
+    exit 1
+fi
+if [[ -z "${NODE_TOKEN}" && ( -z "${WEBDAV_URL}" || -z "${WEBDAV_AUTH}" ) ]]; then
+    echo "[FATAL] 请配置 Master API，或为传统独立模式配置 WebDAV" >&2
     exit 1
 fi
 
@@ -499,6 +503,9 @@ main() {
 
     # 若有更新，统一执行一次服务重载
     if [[ ${#UPDATED_DOMAINS[@]} -gt 0 ]]; then
+        local CERT_SYNC_CHANGED_DOMAINS
+        printf -v CERT_SYNC_CHANGED_DOMAINS '%s\n' "${UPDATED_DOMAINS[@]}"
+        export CERT_SYNC_CHANGED_DOMAINS
         log "INFO" "执行服务校验: ${SERVICE_TEST_CMD}"
         if ! run_service_cmd "服务校验" "${SERVICE_TEST_CMD}"; then
             local test_output
