@@ -100,7 +100,7 @@ ssl.example.com {
 }
 ```
 
-将系统设置中的 Master 对外地址填为 `https://ssl.example.com`。需要记录代理后的来源 IP 时，在 `.env` 的 `FORWARDED_ALLOW_IPS` 填写容器实际看到的可信代理 IP 或网段。
+将系统设置中的 Master 对外地址填为 `https://ssl.example.com`。反代后部署时，请在 `.env` 中填写 Uvicorn 实际看到的代理地址，例如 `FORWARDED_ALLOW_IPS=172.19.0.1`。地址可用逗号分隔，也可以填写专用反代网段。代理应覆盖来自客户端的转发头。留空时，经过同一代理的客户端会共用登录次数。
 
 ### 3. 首次进入 Web 后建议顺序
 
@@ -138,9 +138,9 @@ curl --proto =https --proto-redir =https -fsSL https://ssl.example.com/api/agent
 - 写入 `/etc/default/cert-node`
 - 安装并启用 `cert-puller.service` / `cert-puller.timer`
 
-旧版受管节点需通过 HTTPS 手动更新一次。更新后节点只从 Master API 获取证书。请轮换曾向节点下发的 WebDAV 读写凭据。仅在本地测试时可为安装脚本显式传入 `--allow-insecure`。
+修改证书、临时或日志目录后，运行 `sudo bash install.sh --configure-service`。通过 Web 安装的节点也可运行 `sudo /usr/local/bin/cert-node-agent.sh --configure-service`，再执行 `sudo systemctl daemon-reload`。
 
-修改 `/etc/default/cert-node` 中的证书、日志或临时目录后，执行 `sudo /usr/local/bin/cert-node-agent.sh --configure-service` 和 `sudo systemctl daemon-reload`，让服务允许写入新目录。
+systemd 默认使用独立的短时服务执行校验和重载，支持宝塔、LNMP、OpenResty 的自定义日志及 PID 路径。请在节点配置中填写实际命令和绝对路径，例如 `SERVICE_TEST_CMD='/www/server/nginx/sbin/nginx -t'`。如果命令只需要默认白名单内的写入权限，可设置 `SERVICE_COMMANDS_IN_SANDBOX=1`。
 
 安装后可在 Node 上检查：
 
@@ -148,6 +148,20 @@ curl --proto =https --proto-redir =https -fsSL https://ssl.example.com/api/agent
 systemctl start cert-puller.service
 journalctl -u cert-puller -f
 ```
+
+### 从旧版本升级
+
+1. 为 Master 配置 HTTPS 反代，并在系统设置填写 HTTPS 对外地址。将当前发布包的公钥和签名放到 Master 的 `config/agent-signing/`。
+2. 对已有验签公钥、且版本至少为 `2026.12.02.1` 的节点，可在控制台排队签名升级。其他节点在节点详情复制「更新现有节点」命令，或运行下面的命令。它会沿用现有令牌和自定义设置，将旧 HTTP 地址改为 HTTPS。
+
+   ```bash
+   curl --proto =https --proto-redir =https -fsSL https://ssl.example.com/api/agent.sh |
+     sudo bash -s -- --preserve-config --master-url https://ssl.example.com
+   ```
+
+3. 没有 HTTPS 时，可通过可信渠道把发布源码和公钥复制到节点，再运行 `sudo bash install.sh update_config node --agent-public-key /path/to/public.pem`。仅本地测试可在 Web 安装器显式传 `--allow-insecure`，或在离线安装后手动设置 `ALLOW_INSECURE=1`。轮换已固定的公钥前，先通过可信渠道核对公钥，再加 `--rotate-pubkey`。
+
+截至 **2027-03-02 00:00 UTC（北京时间 08:00）**，旧版受管节点可使用 Master 的临时兼容接口拉取自己已分配的证书。接口提供临时只读凭据，旧节点仍需在截止前更新。请轮换此前下发过的 WebDAV 读写凭据。
 
 ### 签名升级包
 

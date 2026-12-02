@@ -1090,6 +1090,9 @@ def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str, config:
             detail={"error": "This node agent is too old for one-click upgrades and requires one manual bootstrap update."},
         )
 
+    if node_row.get("agent_has_upgrade_key") == 0:
+        raise HTTPException(status_code=409, detail={"error": "Node has no pinned upgrade signing key. Run the manual update first."})
+
     try:
         build_agent_bundle(config.runtime_config_dir / "agent-signing")
     except ValueError as exc:

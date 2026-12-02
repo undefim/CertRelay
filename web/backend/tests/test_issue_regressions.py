@@ -3,8 +3,10 @@ import fcntl
 import hashlib
 import importlib
 import io
+import os
 import subprocess
 import tarfile
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +15,7 @@ from fastapi.testclient import TestClient
 from app.agent_release import build_agent_bundle, latest_agent_version, sign_release
 from app.live_ops import _acme_files, _acme_write_lock, cleanup_bundle, extract_domain_bundle
 from app.routers.node import _observed_client_ip, _render_agent_installer
+from app.timeutil import iso_now
 
 
 @pytest.fixture
@@ -206,3 +209,74 @@ def test_acme_writer_reports_a_readable_timeout(tmp_path, monkeypatch):
                 pytest.fail("Writer acquired a lock held by a reader")
 
     asyncio.run(run())
+
+
+def test_legacy_gateway_only_serves_assigned_certificates(client, monkeypatch):
+    monkeypatch.setattr("app.routers.node.utc_now", lambda: datetime(2026, 12, 3, tzinfo=timezone.utc))
+    headers = login(client)
+    node = client.post("/api/admin/nodes", headers=headers, json={"name": "Legacy Node"}).json()
+    node_headers = {"Authorization": "Bearer " + node["token"]}
+    assert client.post("/api/node/v1/heartbeat", headers=node_headers, json={"version": "2026.08.15.1"}).status_code == 200
+    assignments = client.get("/api/node/v1/assignments", headers=node_headers)
+    assert assignments.status_code == 200
+    assert assignments.headers["Cache-Control"] == "no-store"
+    gateway = assignments.json()["webdav"]
+    assert gateway["url"].endswith("/api/node/v1/legacy-certificates")
+    credentials = tuple(gateway["auth"].split(":", 1))
+    auth = client.app.state.db
+    now = iso_now()
+    auth.execute("INSERT INTO dns_channels VALUES ('c', 'DNS', 'dns_cf', '{}', ?, ?)", (now, now))
+    auth.execute(
+        "INSERT INTO domains (id, domain, dns_channel_id, cert_sha256, created_at, updated_at) "
+        "VALUES ('d', 'example.com', 'c', 'test-digest', ?, ?)",
+        (now, now),
+    )
+    path = "/api/node/v1/legacy-certificates/example.com/example.com.sha256"
+    assert client.get(path, auth=credentials).status_code == 404
+    assert client.put(path, auth=credentials).status_code == 405
+    ok = client.put(f"/api/admin/nodes/{node['id']}/assignments", headers=headers, json={"domainIds": ["d"]})
+    assert ok.status_code == 200
+    assert client.get(path, auth=credentials).text == "test-digest\n"
+
+    assert client.post("/api/node/v1/heartbeat", headers=node_headers,
+                       json={"version": "2026.12.02.3", "hasUpgradeKey": False}).status_code == 200
+    detail = client.get(f"/api/admin/nodes/{node['id']}", headers=headers).json()
+    assert detail["hasUpgradeKey"] is False
+    assert "webdav" not in client.get("/api/node/v1/assignments", headers=node_headers).json()
+    assert client.get(path, auth=credentials).status_code == 401
+
+    assert client.post("/api/node/v1/heartbeat", headers=node_headers, json={"version": "2026.08.15.1"}).status_code == 200
+    monkeypatch.setattr("app.routers.node.utc_now", lambda: datetime(2027, 3, 2, tzinfo=timezone.utc))
+    assert "webdav" not in client.get("/api/node/v1/assignments", headers=node_headers).json()
+    assert client.get(path, auth=credentials).status_code == 401
+
+
+def test_installer_preserves_local_settings_and_uses_explicit_master_url(tmp_path):
+    for directory in ("etc/default", "etc/systemd/system", "usr/local/bin", "var/log", "bin", "certs"):
+        (tmp_path / directory).mkdir(parents=True)
+    config = tmp_path / "etc/default/cert-node"
+    config.write_text(
+        f"MASTER_URL=http://old.example.com\nNODE_TOKEN=old-token\nCERT_BASE_DIR={tmp_path}/certs\n"
+        "ALLOW_INSECURE=1\nTG_CHAT_ID='fixture-chat'\nSERVICE_TEST_CMD='custom nginx -t'\n"
+    )
+    script = _render_agent_installer("http://default.example.com", "#!/bin/bash\nexit 0", "", "", "")
+    for path in ("/etc/", "/etc/default ", "/usr/local/bin", "/var/log"):
+        script = script.replace(path, str(tmp_path) + path)
+    script = script.replace('if [[ ${EUID} -ne 0 ]]; then', 'if false; then')
+    script_file = tmp_path / "installer.sh"
+    script_file.write_text(script)
+    for command in ("apt-get", "systemctl"):
+        executable = tmp_path / "bin" / command
+        executable.write_text("#!/bin/bash\nexit 0\n")
+        executable.chmod(0o700)
+    result = subprocess.run(
+        ["bash", str(script_file), "--preserve-config", "--master-url", "https://new.example.com"],
+        env={**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    result = subprocess.check_output(
+        ["bash", "-c", 'source "$1"; printf "%s\n" "$MASTER_URL" "$NODE_TOKEN" "$TG_CHAT_ID" "$SERVICE_TEST_CMD" "$ALLOW_INSECURE"',
+         "_", str(config)], text=True,
+    )
+    assert result.splitlines() == ["https://new.example.com", "old-token", "fixture-chat", "custom nginx -t", "0"]

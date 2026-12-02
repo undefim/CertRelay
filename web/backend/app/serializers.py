@@ -71,6 +71,7 @@ def public_node(
         "latestAgentVersion": latest_version,
         "updateAvailable": bool(agent_version and agent_update_available(agent_version)),
         "supportsSelfUpdate": supports_self_update(agent_version),
+        "hasUpgradeKey": None if row.get("agent_has_upgrade_key") is None else bool(row["agent_has_upgrade_key"]),
         "certDir": row.get("cert_dir") or "/etc/nginx/ssl",
         "assignedDomainsCount": int(count_row["count"]) if count_row else 0,
         "lastError": row.get("last_error"),

@@ -228,6 +228,7 @@ class NodeHeartbeat(BaseModel):
     ip: str | None = None
     version: str | None = None
     certDir: str | None = None
+    hasUpgradeKey: bool | None = None
 
 
 class NodeReportItem(BaseModel):

@@ -214,24 +214,11 @@ export function NodeDetail() {
   const shellQuote = (value: string) => `'${value.split("'").join(`'"'"'`)}'`;
   const configuredPublicUrl = settings?.node.publicBaseUrl?.trim().replace(/\/+$/, "");
   const publicBaseUrl = configuredPublicUrl || window.location.origin.replace(/\/+$/, "");
-  const manualUpdateCommand = [
-    "sudo bash -c '",
-    "  source /etc/default/cert-node",
-    '  MASTER="${MASTER_URL%/}"',
-    '  curl --proto =https --proto-redir =https -fsSL "${MASTER}/api/agent.sh" | bash -s -- \\',
-    '    --token "${NODE_TOKEN}" \\',
-    '    --master-url "${MASTER}" \\',
-    '    --cert-dir "${CERT_BASE_DIR:-/etc/nginx/ssl}" \\',
-    '    --preserve-config',
-    "'",
-  ].join("\n");
+  const canDownloadInstaller = publicBaseUrl.startsWith("https://");
+  const installerDownload = `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | sudo bash -s --`;
+  const manualUpdateCommand = `${installerDownload} --preserve-config --master-url ${shellQuote(publicBaseUrl)}`;
   const migrationCommand = migrationToken
-    ? [
-        `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | sudo bash -s -- \\`,
-        `  --token ${shellQuote(migrationToken)} \\`,
-        `  --master-url ${shellQuote(publicBaseUrl)} \\`,
-        `  --cert-dir ${shellQuote(node.certDir)}`,
-      ].join("\n")
+    ? `${manualUpdateCommand} --token ${shellQuote(migrationToken)}`
     : "";
 
   const generateMigrationCode = () => {
@@ -305,6 +292,11 @@ export function NodeDetail() {
                   <p>{node.offlineAt ? formatRelative(node.offlineAt) : t("common.never")}</p>
                 </div>
               )}
+              <div className="col-span-2">
+                <p className="text-muted-foreground mb-1">{t("nodeDetail.upgradeKey")}</p>
+                <p>{t(node.hasUpgradeKey === true ? "nodeDetail.upgradeKeyReady"
+                  : node.hasUpgradeKey === false ? "nodeDetail.upgradeKeyMissing" : "nodeDetail.upgradeKeyUnknown")}</p>
+              </div>
               <div className="col-span-2">
                 <p className="text-muted-foreground mb-1">{t("nodeDetail.latestError")}</p>
                 {node.lastError ? (
@@ -530,10 +522,16 @@ export function NodeDetail() {
                 <h3 className="font-medium">{t("nodeDetail.manualUpdateTitle")}</h3>
                 <p className="text-sm text-muted-foreground mt-1">{t("nodeDetail.manualUpdateDescription")}</p>
               </div>
-              <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-5 whitespace-pre-wrap break-all">{manualUpdateCommand}</pre>
-              <Button variant="outline" size="sm" onClick={() => copyToClipboard(manualUpdateCommand, t("nodeDetail.commandCopied"))}>
-                <Copy className="size-4" /> {t("nodeDetail.copyCommand")}
-              </Button>
+              {canDownloadInstaller ? (
+                <>
+                  <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-5 whitespace-pre-wrap break-all">{manualUpdateCommand}</pre>
+                  <Button variant="outline" size="sm" onClick={() => copyToClipboard(manualUpdateCommand, t("nodeDetail.commandCopied"))}>
+                    <Copy className="size-4" /> {t("nodeDetail.copyCommand")}
+                  </Button>
+                </>
+              ) : (
+                <Link className="text-sm text-primary underline" to="/settings">{t("nodeDetail.configureHttps")}</Link>
+              )}
             </div>
 
             <div className="rounded-lg border border-destructive/40 p-4 space-y-3">
@@ -550,7 +548,7 @@ export function NodeDetail() {
                   </Button>
                 </>
               ) : (
-                <Button variant="destructive" onClick={generateMigrationCode} disabled={rotateTokenMutation.isPending}>
+                <Button variant="destructive" onClick={generateMigrationCode} disabled={rotateTokenMutation.isPending || !canDownloadInstaller}>
                   {rotateTokenMutation.isPending ? t("nodeDetail.generatingMigrationCode") : t("nodeDetail.generateMigrationCode")}
                 </Button>
               )}

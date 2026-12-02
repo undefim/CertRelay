@@ -118,7 +118,7 @@ run_service_cmd() {
         output="$(systemd-run --quiet --wait --pipe --collect --service-type=exec \
             --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
             --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
-            /bin/bash -c "${cmd}" </dev/null 2>&1)" || status=$?
+            /bin/bash -c "${cmd//\$/\$\$}" </dev/null 2>&1)" || status=$?
     else
         output="$(eval "${cmd}" 2>&1)" || status=$?
     fi

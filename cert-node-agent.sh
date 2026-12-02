@@ -19,10 +19,12 @@ NODE_API_BASE_SUFFIX="/api/node/v1"
 AGENT_VERSION="2026.12.02.2"
 PINNED_SIGNING_KEY="/etc/ssl-sync-agent.pub"
 CONFIGURE_SERVICE=0
+UPGRADE_PUBLIC_KEY=""
+ROTATE_PUBKEY=0
 
 usage() {
     cat >&2 <<'EOF'
-Usage: cert-node-agent.sh [--config /etc/default/cert-node] [--pull-script /usr/local/bin/cert-node-pull.sh] [--configure-service]
+Usage: cert-node-agent.sh [--config /etc/default/cert-node] [--pull-script /usr/local/bin/cert-node-pull.sh] [--configure-service | --install-public-key PATH [--rotate-pubkey]]
 EOF
 }
 
@@ -35,6 +37,14 @@ while [[ $# -gt 0 ]]; do
         --pull-script)
             PULL_SCRIPT="${2:?missing pull-script path}"
             shift 2
+            ;;
+        --install-public-key)
+            UPGRADE_PUBLIC_KEY="${2:?missing public-key path}"
+            shift 2
+            ;;
+        --rotate-pubkey)
+            ROTATE_PUBKEY=1
+            shift
             ;;
         --configure-service)
             CONFIGURE_SERVICE=1
@@ -51,6 +61,31 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "${UPGRADE_PUBLIC_KEY}" ]]; then
+    if [[ "${EUID}" != 0 ]]; then
+        echo "[ERROR] Install the node upgrade key as root." >&2
+        exit 1
+    fi
+    key_tmp="$(mktemp "${PINNED_SIGNING_KEY}.XXXXXX")"
+    trap 'rm -f -- "${key_tmp}"' EXIT
+    openssl pkey -pubin -in "${UPGRADE_PUBLIC_KEY}" -pubout -out "${key_tmp}"
+    if [[ -e "${PINNED_SIGNING_KEY}" || -L "${PINNED_SIGNING_KEY}" ]]; then
+        if openssl pkey -pubin -in "${PINNED_SIGNING_KEY}" -pubout 2>/dev/null | cmp -s - "${key_tmp}"; then
+            exit 0
+        fi
+        if [[ "${ROTATE_PUBKEY}" != 1 ]]; then
+            echo "[ERROR] The node already trusts a different upgrade key. Verify the new key, then pass --rotate-pubkey." >&2
+            exit 1
+        fi
+    fi
+    mv -f -- "${key_tmp}" "${PINNED_SIGNING_KEY}"
+    exit
+fi
+if [[ "${ROTATE_PUBKEY}" == 1 ]]; then
+    echo "[ERROR] --rotate-pubkey requires --install-public-key." >&2
+    exit 1
+fi
 
 if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "[FATAL] 配置文件不存在: ${CONFIG_FILE}" >&2
@@ -193,15 +228,17 @@ curl_node_api() {
 }
 
 node_heartbeat() {
-    local body reported_ip
+    local body reported_ip has_upgrade_key=0
     reported_ip="$(detect_node_ip)"
-    body="$(python3 - "${AGENT_VERSION}" "${CERT_BASE_DIR}" "${reported_ip}" <<'PY'
+    [[ ! -s "${PINNED_SIGNING_KEY}" ]] || has_upgrade_key=1
+    body="$(python3 - "${AGENT_VERSION}" "${CERT_BASE_DIR}" "${reported_ip}" "${has_upgrade_key}" <<'PY'
 import json, socket, sys
 print(json.dumps({
     "hostname": socket.gethostname(),
     "ip": sys.argv[3],
     "version": sys.argv[1],
     "certDir": sys.argv[2],
+    "hasUpgradeKey": sys.argv[4] == "1",
 }, ensure_ascii=False))
 PY
 )"
@@ -332,7 +369,7 @@ run_logged_cmd() {
         output="$(systemd-run --quiet --wait --pipe --collect --service-type=exec \
             --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
             --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
-            /bin/bash -c "${cmd}" </dev/null 2>&1)" || status=$?
+            /bin/bash -c "${cmd//\$/\$\$}" </dev/null 2>&1)" || status=$?
     else
         output="$(eval "${cmd}" 2>&1)" || status=$?
     fi

@@ -35,7 +35,37 @@ fi
 # 兼容旧的单参数用法 (bash install.sh master|node)
 if [[ "${ACTION}" == "master" || "${ACTION}" == "node" ]]; then
     ROLE="${ACTION}"; ACTION="install"
+    shift
+elif [[ $# -ge 2 ]]; then
+    shift 2
 fi
+
+AGENT_PUBLIC_KEY_FILE=""
+ROTATE_PUBKEY=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --agent-public-key) AGENT_PUBLIC_KEY_FILE="${2:?missing public-key path}"; shift 2 ;;
+        --rotate-pubkey) ROTATE_PUBKEY=1; shift ;;
+        *) error "未知参数: $1"; exit 1 ;;
+    esac
+done
+if [[ -n "${AGENT_PUBLIC_KEY_FILE}" || "${ROTATE_PUBKEY}" == 1 ]]; then
+    if [[ "${ROLE}" != "node" || "${ACTION}" == "uninstall" || -z "${AGENT_PUBLIC_KEY_FILE}" ]]; then
+        error "仅在安装或更新节点时可用 --agent-public-key <path> [--rotate-pubkey]"
+        exit 1
+    fi
+fi
+
+install_upgrade_public_key() {
+    local key_file="${AGENT_PUBLIC_KEY_FILE:-${SCRIPT_DIR}/config/agent-signing/public.pem}"
+    if [[ -n "${AGENT_PUBLIC_KEY_FILE}" || -f "${key_file}" ]]; then
+        local key_args=(--install-public-key "${key_file}")
+        [[ "${ROTATE_PUBKEY}" == 0 ]] || key_args+=(--rotate-pubkey)
+        bash "${SCRIPT_DIR}/cert-node-agent.sh" "${key_args[@]}"
+    elif [[ ! -s /etc/ssl-sync-agent.pub ]]; then
+        warn "尚未安装节点升级验签公钥。可用 --agent-public-key <path> 安装已核对的公钥。"
+    fi
+}
 
 # ── 交互式菜单（无参数时显示）────────────────────────────────────────────────
 if [[ -z "${ACTION}" ]]; then
@@ -113,6 +143,7 @@ install_master() {
 
 # ── Node 安装 ─────────────────────────────────────────────────────────────────
 install_node() {
+    install_upgrade_public_key
     # 脚本
     install -m 750 "${SCRIPT_DIR}/cert-node-agent.sh" /usr/local/bin/cert-node-agent.sh
     info "脚本已安装: /usr/local/bin/cert-node-agent.sh"
@@ -162,6 +193,7 @@ update_config_master() {
 }
 
 update_config_node() {
+    install_upgrade_public_key
     install -m 750 "${SCRIPT_DIR}/cert-node-agent.sh" /usr/local/bin/cert-node-agent.sh
     install -m 750 "${SCRIPT_DIR}/cert-node-pull.sh" /usr/local/bin/cert-node-pull.sh
     install -m 644 "${SCRIPT_DIR}/cert-puller.service" /etc/systemd/system/cert-puller.service

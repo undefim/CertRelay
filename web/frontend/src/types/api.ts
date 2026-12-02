@@ -42,6 +42,7 @@ export interface CertNode {
   latestAgentVersion: string;
   updateAvailable: boolean;
   supportsSelfUpdate: boolean;
+  hasUpgradeKey?: boolean | null;
   certDir: string;
   assignedDomainsCount: number;
   lastError: string | null;

@@ -178,6 +178,7 @@ def _merge_defaults(defaults: dict[str, Any], current: dict[str, Any]) -> dict[s
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "nodes", "agent_version", "TEXT")
+    _ensure_column(conn, "nodes", "agent_has_upgrade_key", "INTEGER")
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -233,6 +234,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     is_online INTEGER NOT NULL DEFAULT 0,
     last_heartbeat_at TEXT,
     agent_version TEXT,
+    agent_has_upgrade_key INTEGER,
     cert_dir TEXT NOT NULL DEFAULT '/etc/nginx/ssl',
     last_error TEXT,
     token_hash TEXT NOT NULL,

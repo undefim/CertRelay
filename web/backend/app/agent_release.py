@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 
 SELF_UPDATE_MIN_VERSION = "2026.12.02.1"
+API_ONLY_CERT_VERSION = "2026.12.02.1"
 AGENT_FILES = (
     ("cert-node-agent.sh", 0o750),
     ("cert-node-pull.sh", 0o750),
@@ -44,6 +45,10 @@ def latest_agent_version() -> str:
 
 def supports_self_update(version: str | None) -> bool:
     return _version_key(version) >= _version_key(SELF_UPDATE_MIN_VERSION)
+
+
+def needs_legacy_certificate_gateway(version: str | None) -> bool:
+    return bool(version and (0,) < _version_key(version) < _version_key(API_ONLY_CERT_VERSION))
 
 
 def agent_update_available(current_version: str | None) -> bool:

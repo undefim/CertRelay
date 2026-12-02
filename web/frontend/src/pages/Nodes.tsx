@@ -241,7 +241,7 @@ export function Nodes() {
                         <span className="font-mono text-xs">{n.agentVersion || t("nodes.versionUnknown")}</span>
                         {n.agentVersion && n.updateAvailable ? (
                           <StatusBadge tone="warning" className="h-5 px-2 text-[11px]">
-                            {n.supportsSelfUpdate ? t("nodes.updateAvailable") : t("nodes.manualBootstrap")}
+                            {n.supportsSelfUpdate && n.hasUpgradeKey !== false ? t("nodes.updateAvailable") : t("nodes.manualBootstrap")}
                           </StatusBadge>
                         ) : null}
                       </div>
@@ -259,8 +259,9 @@ export function Nodes() {
                           <Button
                             variant="ghost"
                             size="icon-sm"
-                            title={n.supportsSelfUpdate ? t("nodes.upgrade") : t("nodes.manualBootstrapHint")}
-                            disabled={!n.isOnline || !n.supportsSelfUpdate || (upgradeMutation.isPending && upgradeMutation.variables === n.id)}
+                            title={n.hasUpgradeKey === false ? t("nodeDetail.upgradeKeyMissing")
+                              : n.supportsSelfUpdate ? t("nodes.upgrade") : t("nodes.manualBootstrapHint")}
+                            disabled={!n.isOnline || !n.supportsSelfUpdate || n.hasUpgradeKey === false || (upgradeMutation.isPending && upgradeMutation.variables === n.id)}
                             onClick={() => upgradeMutation.mutate(n.id)}
                           >
                             <ArrowUpCircle className="text-primary" />

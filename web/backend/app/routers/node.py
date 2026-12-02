@@ -1,32 +1,39 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import io
 import ipaddress
 import logging
 import tarfile
 import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from ..agent_release import build_agent_bundle, latest_agent_version, node_asset_dir
+from ..agent_release import build_agent_bundle, latest_agent_version, needs_legacy_certificate_gateway, node_asset_dir
 from ..db import Database, loads_object, merged_settings
 from ..deps import get_db, get_event_hub
 from ..events import EventHub
 from ..jobs import append_log, finish_job, recover_stale_jobs
 from ..live_ops import cleanup_bundle, extract_domain_bundle
 from ..schemas import NodeCommandAck, NodeHeartbeat, NodeReport
-from ..security import require_node
+from ..security import create_signed_token, hash_secret, require_node, verify_signed_token
 from ..serializers import public_assignment
 from ..telegram import send_telegram_message
-from ..timeutil import iso_now
+from ..timeutil import iso_now, utc_now
 
 router = APIRouter(prefix="/api/node/v1", tags=["node"])
 bootstrap_router = APIRouter(tags=["node"])
 logger = logging.getLogger("ssl_sync.node")
+LEGACY_GATEWAY_END = datetime(2027, 3, 2, tzinfo=timezone.utc)
+LEGACY_GATEWAY_TOKEN_TTL = 3600
+legacy_basic = HTTPBasic()
 
 
 @bootstrap_router.get("/api/agent.sh", include_in_schema=False)
@@ -60,10 +67,11 @@ async def heartbeat(
         """
         UPDATE nodes
         SET ip = ?, cert_dir = ?, is_online = 1, last_heartbeat_at = ?,
-            agent_version = COALESCE(NULLIF(?, ''), agent_version), updated_at = ?
+            agent_version = COALESCE(NULLIF(?, ''), agent_version),
+            agent_has_upgrade_key = COALESCE(?, agent_has_upgrade_key), updated_at = ?
         WHERE id = ?
         """,
-        (ip, cert_dir, now, payload.version or "", now, node["id"]),
+        (ip, cert_dir, now, payload.version or "", payload.hasUpgradeKey, now, node["id"]),
     )
     event_hub.publish(
         "node_heartbeat",
@@ -97,7 +105,10 @@ async def agent_bundle(request: Request, _node: dict[str, Any] = Depends(require
 
 
 @router.get("/assignments")
-async def assignments(node: dict[str, Any] = Depends(require_node), db: Database = Depends(get_db)) -> dict[str, Any]:
+async def assignments(
+    request: Request, response: Response,
+    node: dict[str, Any] = Depends(require_node), db: Database = Depends(get_db),
+) -> dict[str, Any]:
     rows = db.query_all(
         """
         SELECT a.*, d.domain
@@ -108,10 +119,53 @@ async def assignments(node: dict[str, Any] = Depends(require_node), db: Database
         """,
         (node["id"],),
     )
-    return {
+    payload = {
         "nodeId": node["id"],
         "assignments": [public_assignment(row) for row in rows],
     }
+    if _legacy_gateway_enabled(node):
+        token = create_signed_token(
+            request.app.state.config, node["id"], "legacy-certificate",
+            ttl_seconds=LEGACY_GATEWAY_TOKEN_TTL,
+            extra={"binding": hash_secret(node["token_hash"])},
+        )
+        response.headers["Cache-Control"] = "no-store"
+        payload["webdav"] = {
+            "url": f"{_resolve_public_base_url(request, db)}/api/node/v1/legacy-certificates",
+            "auth": f"node:{token}",
+        }
+    return payload
+
+
+def _legacy_gateway_enabled(node: dict[str, Any]) -> bool:
+    return utc_now() < LEGACY_GATEWAY_END and needs_legacy_certificate_gateway(node.get("agent_version"))
+
+
+@router.get("/legacy-certificates/{domain}/{filename}", include_in_schema=False)
+async def legacy_certificate(
+    domain: str,
+    filename: str,
+    request: Request,
+    credentials: HTTPBasicCredentials = Depends(legacy_basic),
+    db: Database = Depends(get_db),
+) -> Response:
+    access = verify_signed_token(request.app.state.config, credentials.password, "legacy-certificate")
+    node = db.query_one("SELECT * FROM nodes WHERE id = ?", (access["sub"],)) if access else None
+    if (credentials.username != "node" or not node or not _legacy_gateway_enabled(node)
+            or not hmac.compare_digest(access.get("binding", ""), hash_secret(node["token_hash"]))):
+        raise HTTPException(status_code=401, detail={"error": "Legacy certificate authorization expired or invalid"})
+
+    assigned = _assigned_domain_for_node(db, node["id"], domain)
+    suffix = filename.removeprefix(f"{domain}.") if filename.startswith(f"{domain}.") else ""
+    headers = {"Cache-Control": "no-store"}
+    if suffix == "sha256":
+        return PlainTextResponse(f"{_certificate_digest(assigned)}\n", headers=headers)
+    if suffix not in {"cer", "key"}:
+        raise HTTPException(status_code=404, detail={"error": "Certificate file is not available"})
+    async with _published_bundle(request, db, assigned) as bundle:
+        content = bundle.chain_file.read_bytes() if suffix == "cer" else bundle.key_file.read_bytes()
+    return Response(content, media_type="application/octet-stream", headers=headers)
+
 
 
 @router.get("/commands")
@@ -150,10 +204,32 @@ async def certificate_sha256(
     db: Database = Depends(get_db),
 ) -> PlainTextResponse:
     assigned_domain = _assigned_domain_for_node(db, node["id"], domain)
-    sha256 = str(assigned_domain.get("cert_sha256") or "").strip()
+    return PlainTextResponse(f"{_certificate_digest(assigned_domain)}\n")
+
+
+def _certificate_digest(row: dict[str, Any]) -> str:
+    sha256 = str(row.get("cert_sha256") or "").strip()
     if not sha256:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "Certificate SHA256 is not available"})
-    return PlainTextResponse(f"{sha256}\n", media_type="text/plain; charset=utf-8")
+        raise HTTPException(status_code=404, detail={"error": "Certificate SHA256 is not available"})
+    return sha256
+
+
+@asynccontextmanager
+async def _published_bundle(request: Request, db: Database, assigned_domain: dict[str, Any]):
+    settings_row = db.query_one("SELECT value FROM app_settings WHERE key = 'settings'")
+    settings = merged_settings(settings_row["value"] if settings_row else "{}")
+    bundle = None
+    try:
+        bundle = await asyncio.to_thread(extract_domain_bundle, request.app.state.config, settings, assigned_domain["domain"])
+        if not assigned_domain.get("cert_sha256") or bundle.sha256 != assigned_domain["cert_sha256"]:
+            raise HTTPException(status_code=503, detail={"error": "Certificate is not published yet"})
+        yield bundle
+    except BlockingIOError as exc:
+        raise HTTPException(status_code=503, detail={"error": "Certificate operation in progress; retry shortly"}) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"error": "Certificate bundle is not available"}) from exc
+    finally:
+        cleanup_bundle(bundle)
 
 
 @router.get("/certificates/{domain}/bundle")
@@ -164,27 +240,13 @@ async def certificate_bundle(
     db: Database = Depends(get_db),
 ) -> Response:
     assigned_domain = _assigned_domain_for_node(db, node["id"], domain)
-    settings_row = db.query_one("SELECT value FROM app_settings WHERE key = 'settings'")
-    settings = merged_settings(settings_row["value"] if settings_row else "{}")
-    config = request.app.state.config
-
-    bundle = None
-    try:
-        bundle = await asyncio.to_thread(extract_domain_bundle, config, settings, assigned_domain["domain"])
-        if not assigned_domain.get("cert_sha256") or bundle.sha256 != assigned_domain["cert_sha256"]:
-            raise HTTPException(status_code=503, detail={"error": "Certificate is not published yet"})
+    async with _published_bundle(request, db, assigned_domain) as bundle:
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             _add_bytes_to_archive(archive, "fullchain.pem", bundle.chain_file.read_bytes())
             _add_bytes_to_archive(archive, "privkey.pem", bundle.key_file.read_bytes())
             _add_bytes_to_archive(archive, "cert.sha256", f"{bundle.sha256}\n".encode("utf-8"))
         payload = buffer.getvalue()
-    except BlockingIOError as exc:
-        raise HTTPException(status_code=503, detail={"error": "Certificate operation in progress; retry shortly"}) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail={"error": "Certificate bundle is not available"}) from exc
-    finally:
-        cleanup_bundle(bundle)
 
     return Response(
         content=payload,
@@ -372,16 +434,19 @@ def _render_agent_installer(
 set -euo pipefail
 
 TOKEN=""
-MASTER_URL={master_url_literal}
-CERT_DIR="/etc/ssl/certs/acme"
+DEFAULT_MASTER_URL={master_url_literal}
+MASTER_URL=""
+CERT_DIR=""
 CONFIG_FILE="/etc/default/cert-node"
 PRESERVE_CONFIG=0
 ALLOW_INSECURE=0
 AGENT_PUBLIC_KEY={public_key_literal}
+PUBLIC_KEY_FILE=""
+ROTATE_PUBKEY=0
 umask 077
 
 usage() {{
-    echo "Usage: bash -s -- --token <node-token> [--master-url <url>] [--cert-dir <path>] [--preserve-config] [--allow-insecure]" >&2
+    echo "Usage: bash -s -- [--token <node-token>] [--master-url <url>] [--cert-dir <path>] [--preserve-config] [--allow-insecure] [--agent-public-key <path>] [--rotate-pubkey]" >&2
 }}
 
 while [[ $# -gt 0 ]]; do
@@ -402,6 +467,14 @@ while [[ $# -gt 0 ]]; do
             PRESERVE_CONFIG=1
             shift
             ;;
+        --agent-public-key)
+            PUBLIC_KEY_FILE="${{2:?missing public-key path}}"
+            shift 2
+            ;;
+        --rotate-pubkey)
+            ROTATE_PUBKEY=1
+            shift
+            ;;
         --allow-insecure)
             ALLOW_INSECURE=1
             shift
@@ -418,10 +491,23 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+OLD_MASTER_URL=""
+OLD_CERT_DIR=""
+OLD_TOKEN=""
+OLD_ALLOW_INSECURE=0
 if [[ "${{PRESERVE_CONFIG}}" == 1 && -f "${{CONFIG_FILE}}" ]]; then
-    MASTER_URL="$(bash -c 'source "$1"; printf %s "${{MASTER_URL:-}}"' _ "${{CONFIG_FILE}}")"
-    CERT_DIR="$(bash -c 'source "$1"; printf %s "${{CERT_BASE_DIR:-/etc/ssl/certs/acme}}"' _ "${{CONFIG_FILE}}")"
+    # Read the trusted installed config in a child shell so it cannot replace CLI arguments.
+    old_values="$(bash -ec '
+        source "$1" >&2
+        printf "OLD_MASTER_URL=%q\nOLD_CERT_DIR=%q\nOLD_TOKEN=%q\nOLD_ALLOW_INSECURE=%q\n" \
+            "${{MASTER_URL:-}}" "${{CERT_BASE_DIR:-}}" "${{NODE_TOKEN:-}}" "${{ALLOW_INSECURE:-0}}"
+    ' _ "${{CONFIG_FILE}}")"
+    eval "${{old_values}}"
 fi
+MASTER_URL="${{MASTER_URL:-${{OLD_MASTER_URL:-${{DEFAULT_MASTER_URL}}}}}}"
+CERT_DIR="${{CERT_DIR:-${{OLD_CERT_DIR:-/etc/ssl/certs/acme}}}}"
+TOKEN="${{TOKEN:-${{OLD_TOKEN}}}}"
+
 case "${{MASTER_URL}}" in
     https://?*) ;;
     http://?*)
@@ -451,24 +537,36 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl openssl python3 tar util-linux
 
-mkdir -p /usr/local/bin /etc/default /etc/systemd/system /var/log
-install -d -m 700 "${{CERT_DIR}}"
-if [[ -n "${{AGENT_PUBLIC_KEY}}" && "${{MASTER_URL}}" == https://* && ! -e /etc/ssl-sync-agent.pub ]]; then
-    public_key_tmp="$(mktemp /etc/.ssl-sync-agent.pub.XXXXXX)"
-    printf '%s\n' "${{AGENT_PUBLIC_KEY}}" > "${{public_key_tmp}}"
-    openssl pkey -pubin -in "${{public_key_tmp}}" -noout
-    mv -f "${{public_key_tmp}}" /etc/ssl-sync-agent.pub
-fi
+install_dir="$(mktemp -d)"
+trap 'rm -rf -- "${{install_dir}}"' EXIT
 
-cat > /usr/local/bin/cert-node-agent.sh <<'EOF_SSL_SYNC_NODE_AGENT'
+cat > "${{install_dir}}/cert-node-agent.sh" <<'EOF_SSL_SYNC_NODE_AGENT'
 {agent_script.rstrip()}
 EOF_SSL_SYNC_NODE_AGENT
-chmod 750 /usr/local/bin/cert-node-agent.sh
 
-cat > /usr/local/bin/cert-node-pull.sh <<'EOF_SSL_SYNC_NODE_PULL'
+cat > "${{install_dir}}/cert-node-pull.sh" <<'EOF_SSL_SYNC_NODE_PULL'
 {pull_script.rstrip()}
 EOF_SSL_SYNC_NODE_PULL
-chmod 750 /usr/local/bin/cert-node-pull.sh
+
+if [[ -z "${{PUBLIC_KEY_FILE}}" && -n "${{AGENT_PUBLIC_KEY}}" && "${{MASTER_URL}}" == https://* ]]; then
+    PUBLIC_KEY_FILE="${{install_dir}}/public.pem"
+    printf '%s\n' "${{AGENT_PUBLIC_KEY}}" > "${{PUBLIC_KEY_FILE}}"
+fi
+if [[ -n "${{PUBLIC_KEY_FILE}}" ]]; then
+    key_args=(--install-public-key "${{PUBLIC_KEY_FILE}}")
+    [[ "${{ROTATE_PUBKEY}}" == 0 ]] || key_args+=(--rotate-pubkey)
+    bash "${{install_dir}}/cert-node-agent.sh" "${{key_args[@]}}"
+elif [[ "${{ROTATE_PUBKEY}}" == 1 ]]; then
+    echo "[ERROR] --rotate-pubkey requires a trusted node upgrade public key." >&2
+    exit 1
+elif [[ ! -s /etc/ssl-sync-agent.pub ]]; then
+    echo "[WARN] No upgrade signing key is installed. Signed upgrades require a trusted public key." >&2
+fi
+
+mkdir -p /usr/local/bin /etc/default /etc/systemd/system /var/log
+install -d -m 700 "${{CERT_DIR}}"
+install -m 750 "${{install_dir}}/cert-node-agent.sh" /usr/local/bin/cert-node-agent.sh
+install -m 750 "${{install_dir}}/cert-node-pull.sh" /usr/local/bin/cert-node-pull.sh
 
 cat > /etc/systemd/system/cert-puller.service <<'EOF_SSL_SYNC_NODE_SERVICE'
 {service_unit.rstrip()}
@@ -482,11 +580,21 @@ if [[ -f "${{CONFIG_FILE}}" ]]; then
     cp "${{CONFIG_FILE}}" "${{CONFIG_FILE}}.bak.$(date '+%Y%m%d_%H%M%S')"
 fi
 
-if [[ "${{PRESERVE_CONFIG}}" != "1" || ! -f "${{CONFIG_FILE}}" ]]; then
-{{
-printf 'MASTER_URL=%q\nNODE_TOKEN=%q\nCERT_BASE_DIR=%q\nALLOW_INSECURE=%q\n' \
-    "${{MASTER_URL}}" "${{TOKEN}}" "${{CERT_DIR}}" "${{ALLOW_INSECURE}}"
-cat <<'EOF_SSL_SYNC_NODE_CONFIG'
+config_tmp="$(mktemp "${{CONFIG_FILE}}.XXXXXX")"
+trap 'rm -rf -- "${{install_dir}}"; rm -f -- "${{config_tmp}}"' EXIT
+if [[ "${{PRESERVE_CONFIG}}" == 1 && -f "${{CONFIG_FILE}}" ]]; then
+    cat "${{CONFIG_FILE}}" > "${{config_tmp}}"
+    if [[ "${{MASTER_URL}}" != "${{OLD_MASTER_URL}}" || "${{TOKEN}}" != "${{OLD_TOKEN}}" ||
+          "${{CERT_DIR}}" != "${{OLD_CERT_DIR}}" || "${{ALLOW_INSECURE}}" != "${{OLD_ALLOW_INSECURE}}" ]]; then
+        printf '\n# Updated node connection settings\nMASTER_URL=%q\nNODE_TOKEN=%q\nCERT_BASE_DIR=%q\nALLOW_INSECURE=%q\n' \
+            "${{MASTER_URL}}" "${{TOKEN}}" "${{CERT_DIR}}" "${{ALLOW_INSECURE}}" >> "${{config_tmp}}"
+    fi
+    echo "[INFO] Existing node settings preserved: ${{CONFIG_FILE}}"
+else
+    {{
+        printf 'MASTER_URL=%q\nNODE_TOKEN=%q\nCERT_BASE_DIR=%q\nALLOW_INSECURE=%q\n' \
+            "${{MASTER_URL}}" "${{TOKEN}}" "${{CERT_DIR}}" "${{ALLOW_INSECURE}}"
+        cat <<'EOF_SSL_SYNC_NODE_CONFIG'
 TMP_BASE='/tmp/ssl_update'
 TG_BOT_TOKEN=''
 TG_CHAT_ID=''
@@ -500,14 +608,9 @@ DOMAINS=()
 WEBDAV_URL=''
 WEBDAV_AUTH=''
 EOF_SSL_SYNC_NODE_CONFIG
-}} > "${{CONFIG_FILE}}"
-chmod 600 "${{CONFIG_FILE}}"
-else
-    if [[ "${{ALLOW_INSECURE}}" == 1 ]]; then
-        printf '\nALLOW_INSECURE=1\n' >> "${{CONFIG_FILE}}"
-    fi
-    echo "[INFO] Existing node config preserved: ${{CONFIG_FILE}}"
+    }} > "${{config_tmp}}"
 fi
+mv -f -- "${{config_tmp}}" "${{CONFIG_FILE}}"
 
 (umask 027; : >> /var/log/cert-node-pull.log)
 /usr/local/bin/cert-node-agent.sh --configure-service
