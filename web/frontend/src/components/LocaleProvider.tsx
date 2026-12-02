@@ -409,6 +409,8 @@ const en = {
   "topbar.toggleTheme": "Toggle theme",
   "topbar.logout": "Log out",
   "event.nodeHeartbeat": "Node heartbeat",
+  "event.nodeNotifyFailed": "Node notification failed",
+  "event.nodeTokenRotated": "Node token rotated",
   "event.jobStarted": "Job started",
   "event.jobFinished": "Job finished",
   "event.deploySuccess": "Deploy success",
@@ -821,6 +823,8 @@ const zh = {
   "topbar.toggleTheme": "切换主题",
   "topbar.logout": "退出登录",
   "event.nodeHeartbeat": "节点心跳",
+  "event.nodeNotifyFailed": "节点通知发送失败",
+  "event.nodeTokenRotated": "节点令牌已轮换",
   "event.jobStarted": "任务开始",
   "event.jobFinished": "任务完成",
   "event.deploySuccess": "部署成功",
@@ -857,6 +861,8 @@ const jobTypeKeys: Record<string, TranslationKey> = {
 
 const eventTypeKeys: Record<string, TranslationKey> = {
   node_heartbeat: "event.nodeHeartbeat",
+  node_notify_failed: "event.nodeNotifyFailed",
+  node_token_rotated: "event.nodeTokenRotated",
   job_started: "event.jobStarted",
   job_finished: "event.jobFinished",
   deploy_success: "event.deploySuccess",

@@ -87,7 +87,7 @@ export interface Job {
 
 export interface SystemEvent {
   id: string;
-  type: 'node_heartbeat' | 'job_started' | 'job_finished' | 'deploy_success' | 'deploy_failed' | 'cert_expiring';
+  type: 'node_heartbeat' | 'node_notify_failed' | 'node_token_rotated' | 'job_started' | 'job_finished' | 'deploy_success' | 'deploy_failed' | 'cert_expiring';
   level: 'info' | 'warning' | 'error' | 'success';
   message: string;
   createdAt: string;
