@@ -1,7 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../lib/api";
+import { ApiClientError, api } from "../lib/api";
 import type { NodeDetailResponse, Domain, Settings as SettingsType } from "../types/api";
 import { Button } from "../components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
@@ -29,10 +29,11 @@ export function NodeDetail() {
   const [selectedDomainIds, setSelectedDomainIds] = useState<string[]>([]);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
-  const { data: node, isLoading } = useQuery<NodeDetailResponse>({
+  const { data: node, isLoading, isError, error, refetch } = useQuery<NodeDetailResponse>({
     queryKey: ['nodes', id],
     queryFn: () => api.get<NodeDetailResponse>(`/admin/nodes/${id}`),
     enabled: !!id,
+    retry: (count, error) => !(error instanceof ApiClientError && error.status === 404) && count < 2,
     refetchInterval: 30000,
   });
 
@@ -163,13 +164,17 @@ export function NodeDetail() {
       </div>
     );
   }
-  if (!node) {
+  if (isError || !node) {
+    const notFound = !id || (error instanceof ApiClientError && error.status === 404);
     return (
       <div className="mx-auto w-full max-w-[1360px] px-4 py-5 sm:px-8 sm:py-7">
         <Card>
           <EmptyState
-            title={t("nodeDetail.notFound")}
-            action={<Button variant="outline" render={<Link to="/nodes" />}><ArrowLeft /> {t("nav.nodes")}</Button>}
+            title={t(notFound ? "nodeDetail.notFound" : "nodeDetail.loadFailed")}
+            description={notFound ? undefined : error?.message}
+            action={notFound
+              ? <Button variant="outline" render={<Link to="/nodes" />}><ArrowLeft /> {t("nav.nodes")}</Button>
+              : <Button variant="outline" onClick={() => void refetch()}>{t("common.retry")}</Button>}
           />
         </Card>
       </div>
