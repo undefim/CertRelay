@@ -335,13 +335,13 @@ process_domain() {
 
     # 6a-pre. 本地证书有效期预检（剩余 > 7 天则跳过，避免频繁调用 Let's Encrypt）
     local renew_days="${RENEW_DAYS_BEFORE:-7}"
-    # acme.sh 为通配符证书创建的目录名带星号前缀: *.domain_ecc 或 domain_ecc（RSA）
-    # 必须用 glob 扫描，不能直接拼字符串路径
+    # 按 acme.sh 的 ECC 和 RSA 目录名称精确查找。
     local acme_cert=""
     local _f
     for _f in \
-        "${ACME_HOME}/"*".${domain}_ecc/fullchain.cer" \
+        "${ACME_HOME}/*.${domain}_ecc/fullchain.cer" \
         "${ACME_HOME}/${domain}_ecc/fullchain.cer" \
+        "${ACME_HOME}/*.${domain}/fullchain.cer" \
         "${ACME_HOME}/${domain}/fullchain.cer"; do
         [[ -f "${_f}" ]] && { acme_cert="${_f}"; break; }
     done
