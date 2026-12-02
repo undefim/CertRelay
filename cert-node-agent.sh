@@ -16,12 +16,13 @@ CONFIG_FILE="/etc/default/cert-node"
 PULL_SCRIPT="/usr/local/bin/cert-node-pull.sh"
 TMP_ROOT="/tmp/ssl-node-agent"
 NODE_API_BASE_SUFFIX="/api/node/v1"
-AGENT_VERSION="2026.12.02.1"
+AGENT_VERSION="2026.12.02.2"
 PINNED_SIGNING_KEY="/etc/ssl-sync-agent.pub"
+CONFIGURE_SERVICE=0
 
 usage() {
     cat >&2 <<'EOF'
-Usage: cert-node-agent.sh [--config /etc/default/cert-node] [--pull-script /usr/local/bin/cert-node-pull.sh]
+Usage: cert-node-agent.sh [--config /etc/default/cert-node] [--pull-script /usr/local/bin/cert-node-pull.sh] [--configure-service]
 EOF
 }
 
@@ -34,6 +35,10 @@ while [[ $# -gt 0 ]]; do
         --pull-script)
             PULL_SCRIPT="${2:?missing pull-script path}"
             shift 2
+            ;;
+        --configure-service)
+            CONFIGURE_SERVICE=1
+            shift
             ;;
         -h|--help)
             usage
@@ -74,6 +79,36 @@ SERVICE_RELOAD_CMD="${SERVICE_RELOAD_CMD:-systemctl reload nginx}"
 NODE_NAME="${NODE_NAME:-$(hostname -s)}"
 NODE_IP="${NODE_IP:-}"
 NODE_IP_DETECT_URL="${NODE_IP_DETECT_URL:-https://api.ipify.org}"
+
+configure_service_paths() {
+    local log_dir drop_in_dir path
+    log_dir="$(dirname "${LOG_FILE}")"
+    drop_in_dir="/etc/systemd/system/cert-puller.service.d"
+    for path in "${CERT_BASE_DIR}" "${TMP_BASE}" "${log_dir}"; do
+        if [[ "${path}" != /* || "${path}" == / || "${path}" == *$'\n'* || "${path}" == *$'\r'* ]]; then
+            printf 'Invalid cert-puller path: %s\n' "${path}" >&2
+            return 1
+        fi
+    done
+    install -d -m 700 "${CERT_BASE_DIR}" "${TMP_BASE}" /var/backups/cert-node-agent
+    mkdir -p "${log_dir}" "${drop_in_dir}"
+    {
+        printf '[Service]\n'
+        for path in "${CERT_BASE_DIR}" "${TMP_BASE}" "${log_dir}"; do
+            [[ "${path}" == /tmp || "${path}" == /tmp/* ]] && continue
+            path="${path//\\/\\\\}"
+            path="${path//\"/\\\"}"
+            path="${path//%/%%}"
+            printf 'ReadWritePaths="%s"\n' "${path}"
+        done
+    } > "${drop_in_dir}/10-config-paths.conf"
+    chmod 644 "${drop_in_dir}/10-config-paths.conf"
+}
+
+if [[ "${CONFIGURE_SERVICE}" == 1 ]]; then
+    configure_service_paths
+    exit
+fi
 
 mkdir -p "$(dirname "${LOG_FILE}")"
 
@@ -353,6 +388,7 @@ build_report_for_domain_ids() {
     local mode="$2"
     local command_exit_code="$3"
     python3 - "${ASSIGNMENTS_TSV}" "${CERT_BASE_DIR}" "${domain_ids_csv}" "${mode}" "${command_exit_code}" > "${REPORT_JSON}" <<'PY'
+import hashlib
 import json
 import subprocess
 import sys
@@ -373,12 +409,20 @@ for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
     if selected_ids and domain_id not in selected_ids:
         continue
     cert_dir = cert_base_dir / domain_name
+    journal = cert_dir / ".deploy-pending"
+    if journal.is_dir():
+        cert_dir = journal / "old"
     sha_file = cert_dir / "cert.sha256"
     chain_file = cert_dir / f"{domain_name}.cer"
+    key_file = cert_dir / f"{domain_name}.key"
 
-    deployed_sha = sha_file.read_text(encoding="utf-8").strip() if sha_file.exists() else None
+    deployed_sha = None
+    if sha_file.is_file() and chain_file.is_file() and key_file.is_file():
+        recorded_sha = sha_file.read_text(encoding="utf-8").strip()
+        if hashlib.sha256(chain_file.read_bytes()).hexdigest() == recorded_sha:
+            deployed_sha = recorded_sha
     local_expiry = None
-    if chain_file.exists():
+    if deployed_sha:
         completed = subprocess.run(
             ["openssl", "x509", "-noout", "-enddate", "-in", str(chain_file)],
             check=False,
@@ -404,7 +448,7 @@ for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
             last_error = "Desired certificate SHA is not deployed on this node yet."
         else:
             status = "error"
-            last_error = "Certificate files are missing locally."
+            last_error = "No committed certificate was found locally."
 
     items.append(
         {
@@ -509,16 +553,16 @@ process_sync_command() {
     local command_exit_code=0
 
     log "INFO" "执行下发命令 ${command_id}: ${domains[*]}"
-    write_runtime_config_for_domains "${domains[@]}"
+    write_runtime_config_for_domains "${domains[@]}" || return 1
     "${PULL_SCRIPT}" --config "${RUNTIME_CONFIG}" || command_exit_code=$?
-    build_report_for_domain_ids "${domain_ids_csv}" "sync" "${command_exit_code}"
-    submit_report
+    build_report_for_domain_ids "${domain_ids_csv}" "sync" "${command_exit_code}" || return 1
+    submit_report || return 1
     local ack_payload ack_status ack_error ack_summary
     ack_payload="$(build_ack_summary "sync" "${command_exit_code}")"
     ack_status="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("status","completed"))' <<< "${ack_payload}")"
     ack_error="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("error") or "")' <<< "${ack_payload}")"
     ack_summary="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("summary") or "")' <<< "${ack_payload}")"
-    ack_command_single "${command_id}" "${ack_status}" "${ack_error}" "${ack_summary}"
+    ack_command_single "${command_id}" "${ack_status}" "${ack_error}" "${ack_summary}" || return 1
     [[ "${ack_status}" == "completed" ]]
 }
 

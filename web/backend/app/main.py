@@ -50,7 +50,7 @@ def create_app() -> FastAPI:
     config.runtime_tmp_dir.mkdir(parents=True, exist_ok=True)
 
     db = Database(config.db_path)
-    db.init(config.admin_username, config.admin_password)
+    db.init(config.admin_username, config.admin_password, config.default_acme_home)
 
     app = FastAPI(
         title="SSL Certificate Sync Master API",

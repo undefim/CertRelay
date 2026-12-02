@@ -52,25 +52,29 @@ class Database:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
-    def init(self, admin_username: str = "admin", admin_password: str = "admin") -> None:
+    def init(
+        self, admin_username: str = "admin", admin_password: str = "admin",
+        default_acme_home: str | None = None,
+    ) -> None:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             _migrate_schema(conn)
             existing = conn.execute("SELECT value FROM app_settings WHERE key = 'settings'").fetchone()
+            settings = merged_settings(existing["value"] if existing else None)
+            if default_acme_home and settings["acme"]["acmeHome"] == DEFAULT_SETTINGS["acme"]["acmeHome"]:
+                settings["acme"]["acmeHome"] = default_acme_home
+            serialized = dumps(settings)
             if existing is None:
                 conn.execute(
                     "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
-                    ("settings", json.dumps(DEFAULT_SETTINGS), iso_now()),
+                    ("settings", serialized, iso_now()),
                 )
-            else:
-                merged = _merge_defaults(DEFAULT_SETTINGS, loads_object(existing["value"]))
-                serialized = dumps(merged)
-                if serialized != existing["value"]:
-                    conn.execute(
-                        "UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'settings'",
-                        (serialized, iso_now()),
-                    )
+            elif serialized != existing["value"]:
+                conn.execute(
+                    "UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'settings'",
+                    (serialized, iso_now()),
+                )
 
             existing_auth = conn.execute("SELECT value FROM app_settings WHERE key = 'auth'").fetchone()
             if existing_auth is None:

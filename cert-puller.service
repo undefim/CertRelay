@@ -1,6 +1,5 @@
 [Unit]
 Description=SSL Certificate Node Agent - Sync and report cert state
-Documentation=man:cert-node-pull(8)
 After=network-online.target
 Wants=network-online.target
 
@@ -15,8 +14,13 @@ ExecStart=/usr/local/bin/cert-node-agent.sh
 User=root
 NoNewPrivileges=yes
 
-# ProtectHome=yes
+ProtectSystem=strict
+ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=-/etc/ssl/certs/acme -/etc/nginx/ssl /var/log -/var/lib/nginx -/var/cache/nginx
+# The signed upgrade can atomically replace its executables and units.
+ReadWritePaths=/usr/local/bin /etc/systemd/system -/var/backups/cert-node-agent
 RestrictSUIDSGID=yes
 
 # 单次同步的运行时限

@@ -73,7 +73,7 @@ info "==== ${ACTION^^} 角色: ${ROLE} ===="
 if [[ "${ACTION}" == "install" ]]; then
     info "检查并安装依赖 (curl, openssl, python3)..."
     apt-get update -qq
-    apt-get install -y -qq curl openssl python3
+    apt-get install -y -qq curl openssl python3 util-linux
 fi
 
 # ── Master 安装 ───────────────────────────────────────────────────────────────
@@ -121,17 +121,8 @@ install_node() {
     install -m 600 "${SCRIPT_DIR}/etc_default_cert-node.conf" /etc/default/cert-node
     warn "请编辑配置文件填写真实凭证: /etc/default/cert-node"
 
-    # 从已安装的配置中读取 CERT_BASE_DIR 并自动创建（去除末尾斜杠）
-    local cert_base
-    cert_base="$(bash -c 'source /etc/default/cert-node 2>/dev/null; printf "%s" "${CERT_BASE_DIR:-/etc/ssl/certs/acme}"')"
-    cert_base="${cert_base%/}"
-    mkdir -p "${cert_base}"
-    chmod 700 "${cert_base}"
-    info "证书目录: ${cert_base} (700)"
-
-    # 日志文件
-    install -m 640 /dev/null /var/log/cert-node-pull.log
-    info "日志文件: /var/log/cert-node-pull.log"
+    (umask 027; : >> /var/log/cert-node-pull.log)
+    /usr/local/bin/cert-node-agent.sh --configure-service
 
     # Systemd units
     install -m 644 "${SCRIPT_DIR}/cert-puller.service" /etc/systemd/system/cert-puller.service
@@ -169,7 +160,6 @@ update_config_node() {
     install -m 750 "${SCRIPT_DIR}/cert-node-pull.sh" /usr/local/bin/cert-node-pull.sh
     install -m 644 "${SCRIPT_DIR}/cert-puller.service" /etc/systemd/system/cert-puller.service
     install -m 644 "${SCRIPT_DIR}/cert-puller.timer" /etc/systemd/system/cert-puller.timer
-    systemctl daemon-reload
 
     if [[ -f /etc/default/cert-node ]]; then
         cp /etc/default/cert-node "/etc/default/cert-node.bak.$(date '+%Y%m%d_%H%M%S')"
@@ -179,14 +169,9 @@ update_config_node() {
         warn "未检测到 Node 配置，已写入模板: /etc/default/cert-node"
     fi
     
-    # 重新读取配置并确认目录
-    local cert_base
-    cert_base="$(bash -c 'source /etc/default/cert-node 2>/dev/null; printf "%s" "${CERT_BASE_DIR:-/etc/ssl/certs/acme}"')"
-    cert_base="${cert_base%/}"
-    mkdir -p "${cert_base}"
-    chmod 700 "${cert_base}"
+    /usr/local/bin/cert-node-agent.sh --configure-service
+    systemctl daemon-reload
     info "✅ Node 脚本与服务定义已更新"
-    info "证书目录: ${cert_base} (700)"
     warn "如需检查配置，请查看: /etc/default/cert-node"
     
     # 可选：如果服务运行中，可以提示重启
@@ -240,6 +225,8 @@ uninstall_node() {
             info "已移除: /etc/systemd/system/${unit}"
         fi
     done
+    rm -f /etc/systemd/system/cert-puller.service.d/10-config-paths.conf
+    rmdir /etc/systemd/system/cert-puller.service.d 2>/dev/null || true
     systemctl daemon-reload
 
     # 脚本

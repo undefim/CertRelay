@@ -525,6 +525,7 @@ else
 fi
 
 (umask 027; : >> /var/log/cert-node-pull.log)
+/usr/local/bin/cert-node-agent.sh --configure-service
 systemctl daemon-reload
 systemctl enable --now cert-puller.timer
 
