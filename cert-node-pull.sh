@@ -213,44 +213,21 @@ fetch_bundle_via_master() {
 
 fetch_remote_sha256() {
     local domain="$1"; local local_path="$2"
-
-    if [[ -n "${WEBDAV_URL}" && -n "${WEBDAV_AUTH}" ]]; then
-        if fetch_file_via_webdav "${domain}/${domain}.sha256" "${local_path}"; then
-            return 0
-        fi
-        if [[ -n "${MASTER_URL}" && -n "${NODE_TOKEN}" ]]; then
-            log "WARN" "[${domain}] WebDAV SHA256 拉取失败，回退到 Master API"
-        fi
-    fi
-
     if [[ -n "${MASTER_URL}" && -n "${NODE_TOKEN}" ]]; then
         fetch_sha_via_master "${domain}" "${local_path}"
         return $?
     fi
-    return 1
+    fetch_file_via_webdav "${domain}/${domain}.sha256" "${local_path}"
 }
 
 fetch_cert_files() {
     local domain="$1"; local tmp_dir="$2"
-
-    if [[ -n "${WEBDAV_URL}" && -n "${WEBDAV_AUTH}" ]]; then
-        local failed=0
-        fetch_file_via_webdav "${domain}/${domain}.cer" "${tmp_dir}/fullchain.pem" || failed=1
-        fetch_file_via_webdav "${domain}/${domain}.key" "${tmp_dir}/privkey.pem" || failed=1
-        if [[ ${failed} -eq 0 ]]; then
-            return 0
-        fi
-        rm -f "${tmp_dir}/fullchain.pem" "${tmp_dir}/privkey.pem"
-        if [[ -n "${MASTER_URL}" && -n "${NODE_TOKEN}" ]]; then
-            log "WARN" "[${domain}] WebDAV 证书下载失败，回退到 Master API"
-        fi
-    fi
-
     if [[ -n "${MASTER_URL}" && -n "${NODE_TOKEN}" ]]; then
         fetch_bundle_via_master "${domain}" "${tmp_dir}"
         return $?
     fi
-    return 1
+    fetch_file_via_webdav "${domain}/${domain}.cer" "${tmp_dir}/fullchain.pem" &&
+        fetch_file_via_webdav "${domain}/${domain}.key" "${tmp_dir}/privkey.pem"
 }
 
 # ── 4. 清理单个域名的临时文件 ─────────────────────────────────────────────────

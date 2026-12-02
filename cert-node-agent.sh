@@ -63,8 +63,6 @@ fi
 
 MASTER_URL="${MASTER_URL:-}"
 NODE_TOKEN="${NODE_TOKEN:-}"
-WEBDAV_URL="${WEBDAV_URL:-}"
-WEBDAV_AUTH="${WEBDAV_AUTH:-}"
 TG_BOT_TOKEN="${TG_BOT_TOKEN:-}"
 TG_CHAT_ID="${TG_CHAT_ID:-}"
 CERT_BASE_DIR="${CERT_BASE_DIR:-/etc/ssl/certs/acme}"
@@ -186,19 +184,6 @@ with open(sys.argv[2], "w", encoding="utf-8") as fh:
         ]
         fh.write("\t".join(fields) + "\n")
 PY
-    WEBDAV_URL="$(python3 - "${ASSIGNMENTS_JSON}" <<'PY'
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-print((data.get("webdav") or {}).get("url") or "")
-PY
-)"
-    WEBDAV_AUTH="$(python3 - "${ASSIGNMENTS_JSON}" <<'PY'
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-print((data.get("webdav") or {}).get("auth") or "")
-PY
-)"
-
     DOMAINS=()
     declare -gA DOMAIN_IDS=()
     declare -gA DOMAIN_NAMES_BY_ID=()
@@ -256,11 +241,6 @@ resolve_domain_names_from_ids() {
 
 write_runtime_config_for_domains() {
     local domains=("$@")
-    if [[ -z "${WEBDAV_URL}" || -z "${WEBDAV_AUTH}" ]]; then
-        log "ERROR" "Master 未返回 WebDAV 配置，无法执行同步"
-        return 1
-    fi
-
     {
         printf "DOMAINS=("
         local domain
@@ -268,8 +248,6 @@ write_runtime_config_for_domains() {
             printf "%s " "$(shell_quote "${domain}")"
         done
         printf ")\n"
-        printf "WEBDAV_URL=%s\n" "$(shell_quote "${WEBDAV_URL}")"
-        printf "WEBDAV_AUTH=%s\n" "$(shell_quote "${WEBDAV_AUTH}")"
         printf "MASTER_URL=%s\n" "$(shell_quote "${MASTER_URL}")"
         printf "NODE_TOKEN=%s\n" "$(shell_quote "${NODE_TOKEN}")"
         printf "CERT_BASE_DIR=%s\n" "$(shell_quote "${CERT_BASE_DIR}")"

@@ -102,17 +102,9 @@ async def assignments(node: dict[str, Any] = Depends(require_node), db: Database
         """,
         (node["id"],),
     )
-    settings_row = db.query_one("SELECT value, updated_at FROM app_settings WHERE key = 'settings'")
-    settings = merged_settings(settings_row["value"] if settings_row else "{}")
-    webdav = settings.get("webdav", {})
     return {
         "nodeId": node["id"],
         "assignments": [public_assignment(row) for row in rows],
-        "settingsUpdatedAt": settings_row.get("updated_at") if settings_row else None,
-        "webdav": {
-            "url": str(webdav.get("url") or ""),
-            "auth": str(webdav.get("auth") or ""),
-        },
     }
 
 
