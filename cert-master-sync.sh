@@ -108,6 +108,14 @@ if [[ ${#DOMAINS[@]} -gt 1 ]]; then
 fi
 
 # ── 1. 日志函数 ───────────────────────────────────────────────────────────────
+curl_secret_option() {
+    local option="$1" value="$2"
+    [[ "${value}" != *$'\r'* && "${value}" != *$'\n'* ]] || return 1
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s = "%s"\n' "${option}" "${value}"
+}
+
 log() {
     local level="$1"; shift
     local msg="$*"
@@ -138,7 +146,7 @@ send_tg_msg() {
 
     # 自动获取公网 IP
     if [[ -z "${MASTER_PUBLIC_IP:-}" ]]; then
-        MASTER_PUBLIC_IP="$(curl -s -4 --max-time 2 ifconfig.me 2>/dev/null || echo '未知IP')"
+        MASTER_PUBLIC_IP="$(curl -q --connect-timeout 2 -s -4 --max-time 2 ifconfig.me 2>/dev/null || echo '未知IP')"
     fi
     local ip_info="[角色: Master] [IP: ${MASTER_PUBLIC_IP}]"
     if [[ -n "${body}" ]]; then
@@ -154,9 +162,8 @@ send_tg_msg() {
 
     local http_code
     # 全部参数均用 --data-urlencode，避免混用 -d/-–data-urlencode 导致编码不一致引发 HTTP 400
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        --max-time 15 \
-        "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+    http_code=$(curl_secret_option url "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" |
+        curl -q --config - --connect-timeout 10 --max-time 15 -s -o /dev/null -w "%{http_code}" \
         --data-urlencode "chat_id=${TG_CHAT_ID}" \
         --data-urlencode "parse_mode=HTML" \
         --data-urlencode "text=${text}" 2>/dev/null) || true
@@ -191,17 +198,12 @@ push_to_openlist() {
         return 1
     fi
 
-    log "INFO" "上传 → ${remote_url}"
+    log "INFO" "上传 → ${remote_subpath}"
 
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        --max-time 60 \
-        --retry 3 \
-        --retry-delay 5 \
-        --retry-connrefused \
-        -u "${WEBDAV_AUTH}" \
-        -T "${local_file}" \
-        "${remote_url}")
+    http_code=$( { curl_secret_option user "${WEBDAV_AUTH}" && curl_secret_option url "${remote_url}"; } |
+        curl -q --config - --connect-timeout 10 --max-time 60 -sS -o /dev/null -w "%{http_code}" \
+            --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused -T "${local_file}") || return 1
 
     case "${http_code}" in
         200|201|204)
@@ -225,11 +227,10 @@ ensure_webdav_dir() {
     local remote_url="${WEBDAV_URL}/${dir_path}/"
     # WebDAV MKCOL 创建目录，忽略 405(已存在)
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        --max-time 15 \
-        -u "${WEBDAV_AUTH}" \
-        -X MKCOL "${remote_url}" 2>/dev/null) || true
-    log "INFO" "MKCOL ${remote_url} → HTTP ${http_code}"
+    http_code=$( { curl_secret_option user "${WEBDAV_AUTH}" && curl_secret_option url "${remote_url}"; } |
+        curl -q --config - --connect-timeout 10 --max-time 15 -sS -o /dev/null -w "%{http_code}" \
+            -X MKCOL) || return 1
+    log "INFO" "MKCOL ${dir_path} → HTTP ${http_code}"
     [[ "${http_code}" == "201" || "${http_code}" == "405" ]]
 }
 
@@ -463,7 +464,7 @@ process_domain() (
         ! push_to_openlist "${key_file}" "${domain}/${domain}.key" ||
         ! push_to_openlist "${sha256_file}" "${domain}/${domain}.sha256"; then
         log "ERROR" "[${domain}] 文件上传失败"
-        notify_domain_tg "🚨 [ERROR] 上传失败: ${domain}" "WebDAV: ${WEBDAV_URL}/${domain}/"
+        notify_domain_tg "🚨 [ERROR] 上传失败: ${domain}" "WebDAV: ${domain}/"
         return 1
     fi
 
@@ -479,7 +480,7 @@ process_domain() (
         "到期: ${cert_expiry}
 DNS渠道: ${dns_plugin}
 SHA256: ${cert_sha256}
-上传: ${WEBDAV_URL}/${domain}/
+上传: ${domain}/
 时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 
     log "INFO" "[${domain}] ---- 处理完成 ----"

@@ -71,6 +71,14 @@ MASTER_URL="${MASTER_URL%/}"
 MASTER_CERT_API_BASE="${MASTER_URL}/api/node/v1/certificates"
 
 # ── 1. 日志 ───────────────────────────────────────────────────────────────────
+curl_secret_option() {
+    local option="$1" value="$2"
+    [[ "${value}" != *$'\r'* && "${value}" != *$'\n'* ]] || return 1
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s = "%s"\n' "${option}" "${value}"
+}
+
 log() {
     local level="$1"; shift
     local ts; ts="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -134,7 +142,7 @@ send_tg_msg() {
 
     # 自动获取公网 IP 并追加到 body（带缓存避免频繁请求）
     if [[ -z "${NODE_PUBLIC_IP:-}" ]]; then
-        NODE_PUBLIC_IP="$(curl --connect-timeout 2 -s -4 --max-time 2 ifconfig.me 2>/dev/null || echo '未知IP')"
+        NODE_PUBLIC_IP="$(curl -q --connect-timeout 2 -s -4 --max-time 2 ifconfig.me 2>/dev/null || echo '未知IP')"
     fi
     local ip_info="[角色: Node] [IP: ${NODE_PUBLIC_IP}]"
     if [[ -n "${body}" ]]; then
@@ -149,9 +157,8 @@ send_tg_msg() {
     text="$(printf '<b>%s</b>\n<pre>%s</pre>' "${safe_title}" "${safe_body}")"
     local http_code
     # 全部参数用 --data-urlencode，避免混用导致 HTTP 400
-    http_code=$(curl --connect-timeout 10 -s -o /dev/null -w "%{http_code}" \
-        --max-time 15 \
-        "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+    http_code=$(curl_secret_option url "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" |
+        curl -q --config - --connect-timeout 10 --max-time 15 -s -o /dev/null -w "%{http_code}" \
         --data-urlencode "chat_id=${TG_CHAT_ID}" \
         --data-urlencode "parse_mode=HTML" \
         --data-urlencode "text=${text}" 2>/dev/null) || true
@@ -162,9 +169,9 @@ send_tg_msg() {
 fetch_file_via_webdav() {
     local remote_subpath="$1"; local local_path="$2"
     local http_code
-    http_code=$(curl --connect-timeout 10 -s -L -o "${local_path}" -w "%{http_code}" \
-        --max-time 60 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
-        -u "${WEBDAV_AUTH}" "${WEBDAV_URL}/${remote_subpath}")
+    http_code=$( { curl_secret_option user "${WEBDAV_AUTH}" && curl_secret_option url "${WEBDAV_URL}/${remote_subpath}"; } |
+        curl -q --config - --connect-timeout 10 --max-time 60 -sS -L -o "${local_path}" -w "%{http_code}" \
+            --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused) || return 1
     if [[ "${http_code}" == "200" ]]; then
         log "INFO" "✅ 下载成功: ${remote_subpath}"; return 0
     else
@@ -175,10 +182,10 @@ fetch_file_via_webdav() {
 fetch_sha_via_master() {
     local domain="$1"; local local_path="$2"
     local http_code
-    http_code="$(curl --connect-timeout 10 -sS -L -o "${local_path}" -w "%{http_code}" \
+    http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
+        curl -q --config - --connect-timeout 10 -sS -o "${local_path}" -w "%{http_code}" \
         --max-time 60 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
-        -H "Authorization: Bearer ${NODE_TOKEN}" \
-        "${MASTER_CERT_API_BASE}/${domain}/sha256")"
+        "${MASTER_CERT_API_BASE}/${domain}/sha256")" || return 1
     if [[ "${http_code}" == "200" ]]; then
         log "INFO" "✅ 通过 Master API 获取 SHA256 成功: ${domain}"
         return 0
@@ -191,10 +198,10 @@ fetch_bundle_via_master() {
     local domain="$1"; local tmp_dir="$2"
     local bundle_path="${tmp_dir}/bundle.tar.gz"
     local http_code
-    http_code="$(curl --connect-timeout 10 -sS -L -o "${bundle_path}" -w "%{http_code}" \
+    http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
+        curl -q --config - --connect-timeout 10 -sS -o "${bundle_path}" -w "%{http_code}" \
         --max-time 120 --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused \
-        -H "Authorization: Bearer ${NODE_TOKEN}" \
-        "${MASTER_CERT_API_BASE}/${domain}/bundle")"
+        "${MASTER_CERT_API_BASE}/${domain}/bundle")" || return 1
     if [[ "${http_code}" != "200" ]]; then
         log "ERROR" "❌ 通过 Master API 获取证书包失败 (HTTP ${http_code}): ${domain}"
         return 1

@@ -76,6 +76,14 @@ NODE_IP_DETECT_URL="${NODE_IP_DETECT_URL:-https://api.ipify.org}"
 
 mkdir -p "$(dirname "${LOG_FILE}")"
 
+curl_secret_option() {
+    local option="$1" value="$2"
+    [[ "${value}" != *$'\r'* && "${value}" != *$'\n'* ]] || return 1
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s = "%s"\n' "${option}" "${value}"
+}
+
 log() {
     local level="$1"; shift
     local ts
@@ -113,22 +121,16 @@ curl_node_api() {
     local path="$2"
     local body="${3:-}"
     local output_file="${4:?missing output file}"
-    local http_code
+    local http_code transport_status=0
+    local args=(-X "${method}")
     if [[ -n "${body}" ]]; then
-        http_code="$(curl --connect-timeout 10 --max-time 120 -sS -o "${output_file}" -w "%{http_code}" \
-            -X "${method}" \
-            -H "Authorization: Bearer ${NODE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            --data "${body}" \
-            "${NODE_API_BASE}${path}")"
-    else
-        http_code="$(curl --connect-timeout 10 --max-time 120 -sS -o "${output_file}" -w "%{http_code}" \
-            -X "${method}" \
-            -H "Authorization: Bearer ${NODE_TOKEN}" \
-            "${NODE_API_BASE}${path}")"
+        args+=(-H "Content-Type: application/json" --data "${body}")
     fi
+    http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
+        curl -q --config - --connect-timeout 10 --max-time 120 -sS -o "${output_file}" -w "%{http_code}" \
+            "${args[@]}" "${NODE_API_BASE}${path}")" || transport_status=$?
 
-    if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
+    if [[ ${transport_status} -ne 0 || "${http_code}" != 2[0-9][0-9] ]]; then
         local detail=""
         if [[ -s "${output_file}" ]]; then
             detail="$(tr '\n' ' ' < "${output_file}")"
@@ -157,7 +159,7 @@ PY
 detect_node_ip() {
     local candidate="${NODE_IP}"
     if [[ -z "${candidate}" && -n "${NODE_IP_DETECT_URL}" ]]; then
-        candidate="$(curl --connect-timeout 4 -fsS -4 --max-time 4 "${NODE_IP_DETECT_URL}" 2>/dev/null || true)"
+        candidate="$(curl -q --connect-timeout 4 -fsS -4 --max-time 4 "${NODE_IP_DETECT_URL}" 2>/dev/null || true)"
     fi
     python3 - "${candidate}" <<'PY'
 import ipaddress, sys
@@ -541,9 +543,9 @@ process_upgrade_command() {
 
     install -d -m 700 "${upgrade_dir}"
     log "INFO" "开始升级 Node Agent: ${AGENT_VERSION} -> ${target_version:-latest}"
-    http_code="$(curl --connect-timeout 10 -sS -L -o "${bundle_file}" -w "%{http_code}" \
+    http_code="$(curl_secret_option header "Authorization: Bearer ${NODE_TOKEN}" |
+        curl -q --config - --connect-timeout 10 -sS -o "${bundle_file}" -w "%{http_code}" \
         --max-time 120 --retry 3 --retry-max-time 120 --retry-delay 3 --retry-connrefused \
-        -H "Authorization: Bearer ${NODE_TOKEN}" \
         "${NODE_API_BASE}/agent/bundle")" || curl_status=$?
     if [[ ${curl_status} -ne 0 || "${http_code}" != "200" ]]; then
         local error="Agent upgrade bundle download failed (curl ${curl_status}, HTTP ${http_code:-000})."
