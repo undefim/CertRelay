@@ -26,6 +26,12 @@ if [[ ${EUID} -ne 0 ]]; then
     exit 1
 fi
 
+if [[ "${ACTION}" == "--configure-service" ]]; then
+    /usr/local/bin/cert-node-agent.sh --configure-service
+    systemctl daemon-reload
+    exit
+fi
+
 # 兼容旧的单参数用法 (bash install.sh master|node)
 if [[ "${ACTION}" == "master" || "${ACTION}" == "node" ]]; then
     ROLE="${ACTION}"; ACTION="install"

@@ -114,7 +114,14 @@ run_service_cmd() {
     local cmd="$2"
     local output status=0
 
-    output="$(eval "${cmd}" 2>&1)" || status=$?
+    if [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]]; then
+        output="$(systemd-run --quiet --wait --pipe --collect --service-type=exec \
+            --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
+            --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
+            /bin/bash -c "${cmd}" </dev/null 2>&1)" || status=$?
+    else
+        output="$(eval "${cmd}" 2>&1)" || status=$?
+    fi
     LAST_CMD_OUTPUT="${output}"
 
     if [[ -n "${output}" ]]; then
@@ -124,10 +131,16 @@ run_service_cmd() {
     fi
 
     if [[ ${status} -ne 0 ]]; then
-        log "ERROR" "${label}失败 (exit ${status})"
-        return "${status}"
+        local message="${label}失败 (exit ${status})"
+        if [[ "${output}" == *"Read-only file system"* || "${output}" == *"EROFS"* ]]; then
+            message="${label}无法写入只读文件系统，请检查服务的日志、PID 路径和 systemd 写入权限。"
+        fi
+        log "ERROR" "${message}"
+        if [[ -n "${NODE_SERVICE_ERROR_FILE:-}" ]]; then
+            printf '%s\n' "${message}" > "${NODE_SERVICE_ERROR_FILE}" || true
+        fi
     fi
-    return 0
+    return "${status}"
 }
 
 # ── 2. Telegram 告警 ──────────────────────────────────────────────────────────

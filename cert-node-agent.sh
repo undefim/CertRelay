@@ -156,6 +156,7 @@ ASSIGNMENTS_TSV="${STATE_DIR}/assignments.tsv"
 COMMANDS_JSON="${STATE_DIR}/commands.json"
 REPORT_JSON="${STATE_DIR}/report.json"
 RUNTIME_CONFIG="${STATE_DIR}/cert-node-runtime.conf"
+NODE_SERVICE_ERROR_FILE="${STATE_DIR}/service-error"
 
 cleanup() {
     rm -rf "${STATE_DIR}"
@@ -306,6 +307,8 @@ write_runtime_config_for_domains() {
         printf "TELEGRAM_ENABLED='0'\n"
         printf "TG_BOT_TOKEN=%s\n" "$(shell_quote "${TG_BOT_TOKEN}")"
         printf "TG_CHAT_ID=%s\n" "$(shell_quote "${TG_CHAT_ID}")"
+        printf "NODE_SERVICE_ERROR_FILE=%s\n" "$(shell_quote "${NODE_SERVICE_ERROR_FILE}")"
+        printf "SERVICE_COMMANDS_IN_SANDBOX=%s\n" "$(shell_quote "${SERVICE_COMMANDS_IN_SANDBOX:-0}")"
         printf "SERVICE_TEST_CMD=%s\n" "$(shell_quote "${SERVICE_TEST_CMD}")"
         printf "SERVICE_RELOAD_CMD=%s\n" "$(shell_quote "${SERVICE_RELOAD_CMD}")"
         printf "LOG_FILE=%s\n" "$(shell_quote "${LOG_FILE}")"
@@ -320,11 +323,28 @@ run_logged_cmd() {
     local output
     local status=0
 
-    output="$(eval "${cmd}" 2>&1)" || status=$?
+    if [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]]; then
+        output="$(systemd-run --quiet --wait --pipe --collect --service-type=exec \
+            --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
+            --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
+            /bin/bash -c "${cmd}" </dev/null 2>&1)" || status=$?
+    else
+        output="$(eval "${cmd}" 2>&1)" || status=$?
+    fi
     if [[ -n "${output}" ]]; then
         while IFS= read -r line; do
             log "INFO" "[${label}] ${line}"
         done <<< "${output}"
+    fi
+    if [[ ${status} -ne 0 ]]; then
+        local message="${label}失败 (exit ${status})"
+        if [[ "${output}" == *"Read-only file system"* || "${output}" == *"EROFS"* ]]; then
+            message="${label}无法写入只读文件系统，请检查服务的日志、PID 路径和 systemd 写入权限。"
+        fi
+        log "ERROR" "${message}"
+        if [[ -n "${NODE_SERVICE_ERROR_FILE:-}" ]]; then
+            printf '%s\n' "${message}" > "${NODE_SERVICE_ERROR_FILE}" || true
+        fi
     fi
     return "${status}"
 }
@@ -402,7 +422,7 @@ build_report_for_domain_ids() {
     local domain_ids_csv="$1"
     local mode="$2"
     local command_exit_code="$3"
-    python3 - "${ASSIGNMENTS_TSV}" "${CERT_BASE_DIR}" "${domain_ids_csv}" "${mode}" "${command_exit_code}" > "${REPORT_JSON}" <<'PY'
+    python3 - "${ASSIGNMENTS_TSV}" "${CERT_BASE_DIR}" "${domain_ids_csv}" "${mode}" "${command_exit_code}" "${NODE_SERVICE_ERROR_FILE}" > "${REPORT_JSON}" <<'PY'
 import hashlib
 import json
 import subprocess
@@ -416,6 +436,8 @@ selected_ids = {item for item in sys.argv[3].split(",") if item}
 mode = sys.argv[4]
 command_exit_code = int(sys.argv[5])
 
+service_error_file = Path(sys.argv[6])
+service_error = service_error_file.read_text(encoding="utf-8").strip() if service_error_file.is_file() else ""
 items = []
 for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
     if not raw_line.strip():
@@ -464,6 +486,10 @@ for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
         else:
             status = "error"
             last_error = "No committed certificate was found locally."
+
+    if service_error and (mode == "delete" or status == "error"):
+        status = "error"
+        last_error = service_error
 
     items.append(
         {
@@ -568,6 +594,7 @@ process_sync_command() {
     local command_exit_code=0
 
     log "INFO" "执行下发命令 ${command_id}: ${domains[*]}"
+    rm -f -- "${NODE_SERVICE_ERROR_FILE}"
     write_runtime_config_for_domains "${domains[@]}" || return 1
     "${PULL_SCRIPT}" --config "${RUNTIME_CONFIG}" || command_exit_code=$?
     build_report_for_domain_ids "${domain_ids_csv}" "sync" "${command_exit_code}" || return 1
@@ -589,6 +616,7 @@ process_delete_command() {
     local command_exit_code=0
 
     log "INFO" "执行删除命令 ${command_id}: ${domains[*]}"
+    rm -f -- "${NODE_SERVICE_ERROR_FILE}"
     delete_certificates_for_domains "${domains[@]}" || command_exit_code=$?
     build_report_for_domain_ids "${domain_ids_csv}" "delete" "${command_exit_code}"
     submit_report
@@ -610,12 +638,15 @@ process_removed_domain_command() {
         [[ -n "${domain}" && -z "${DOMAIN_IDS[${domain}]:-}" ]] || continue
         selected+=("${domain}")
     done
+    rm -f -- "${NODE_SERVICE_ERROR_FILE}"
     if [[ ${#selected[@]} -eq 0 ]]; then
         ack_command_single "${command_id}" completed "" "Certificate kept because the domain is assigned again."
     elif delete_certificates_for_domains "${selected[@]}"; then
         ack_command_single "${command_id}" completed "" "Removed certificates for: ${selected[*]}"
     else
-        ack_command_single "${command_id}" failed "Node certificate deletion failed. Check the node log."
+        local error="Node certificate deletion failed. Check the node log."
+        [[ ! -s "${NODE_SERVICE_ERROR_FILE}" ]] || error="$(cat "${NODE_SERVICE_ERROR_FILE}")"
+        ack_command_single "${command_id}" failed "${error}"
         return 1
     fi
 }

@@ -9,13 +9,13 @@ Type=oneshot
 # cert-node-pull.sh 会自行 source /etc/default/cert-node。
 
 ExecStart=/usr/local/bin/cert-node-agent.sh
+Environment=CERT_SYNC_SYSTEMD=1
 
 # 安全加固
 User=root
 NoNewPrivileges=yes
 
 ProtectSystem=strict
-ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ReadWritePaths=-/etc/ssl/certs/acme -/etc/nginx/ssl /var/log -/var/lib/nginx -/var/cache/nginx
