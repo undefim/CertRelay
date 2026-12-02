@@ -22,6 +22,8 @@ class AppConfig:
     allow_origins: list[str]
     node_heartbeat_interval_seconds: int
     node_offline_missed_heartbeats: int
+    event_retention_days: int = 14
+    job_retention_days: int = 30
 
 
 def load_config() -> AppConfig:
@@ -66,6 +68,8 @@ def load_config() -> AppConfig:
         master_script=Path(os.getenv("SSL_SYNC_MASTER_SCRIPT", "/usr/local/bin/cert-master-sync.sh")).expanduser(),
         allow_origins=origins,
         node_heartbeat_interval_seconds=max(1, int(os.getenv("SSL_SYNC_NODE_HEARTBEAT_INTERVAL_SECONDS", "150"))),
+        event_retention_days=max(1, int(os.getenv("SSL_SYNC_EVENT_RETENTION_DAYS", "14"))),
+        job_retention_days=max(1, int(os.getenv("SSL_SYNC_JOB_RETENTION_DAYS", "30"))),
         node_offline_missed_heartbeats=max(1, int(os.getenv("SSL_SYNC_NODE_OFFLINE_MISSED_HEARTBEATS", "5"))),
     )
 

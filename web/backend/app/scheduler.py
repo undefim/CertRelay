@@ -6,10 +6,10 @@ import fcntl
 import logging
 from datetime import timedelta
 
-from .db import merged_settings
+from .db import Database, merged_settings
 from .jobs import append_log, create_job, finish_job, recover_stale_jobs
 from .live_ops import cleanup_bundle, mark_domain_error, run_domain_script, update_domain_state
-from .timeutil import iso_now, parse_iso, utc_now
+from .timeutil import iso_now, parse_iso, to_iso, utc_now
 
 logger = logging.getLogger("ssl_sync.scheduler")
 
@@ -90,6 +90,23 @@ def queue_deployments(app) -> None:
         _queue_node_command(db, app.state.event_hub, node_id, "sync_domains", ids)
 
 
+def prune_history(db: Database, event_days: int, job_days: int) -> None:
+    now = utc_now()
+    with db.connect() as conn:
+        conn.execute("DELETE FROM events WHERE created_at < ?", (to_iso(now - timedelta(days=event_days)),))
+        conn.execute(
+            "DELETE FROM events WHERE type = 'node_heartbeat' AND created_at < ?",
+            (to_iso(now - timedelta(days=1)),),
+        )
+        conn.execute(
+            """
+            DELETE FROM jobs WHERE status <> 'running' AND COALESCE(ended_at, updated_at) < ?
+              AND NOT EXISTS (SELECT 1 FROM node_commands WHERE job_id = jobs.id AND status = 'pending')
+            """,
+            (to_iso(now - timedelta(days=job_days)),),
+        )
+
+
 async def run_scheduler(app) -> None:
     # One owner per database, including multi-worker deployments.
     with open(str(app.state.config.db_path) + ".scheduler.lock", "a") as lock:
@@ -101,6 +118,8 @@ async def run_scheduler(app) -> None:
                 continue
             break
         renewal = None
+        next_prune = 0.0
+        clock = asyncio.get_running_loop().time
         try:
             while True:
                 try:
@@ -108,6 +127,10 @@ async def run_scheduler(app) -> None:
                     # Run the watchdog even while ACME renewal is still busy.
                     recover_stale_jobs(app.state.db, app.state.event_hub)
                     queue_deployments(app)
+                    config = app.state.config
+                    if clock() >= next_prune:
+                        prune_history(app.state.db, config.event_retention_days, config.job_retention_days)
+                        next_prune = clock() + 3600
                     if renewal is None or renewal.done():
                         if renewal is not None:
                             try:

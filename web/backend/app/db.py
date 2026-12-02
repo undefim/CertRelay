@@ -289,6 +289,7 @@ CREATE TABLE IF NOT EXISTS events (
 SCHEMA += """
 CREATE INDEX IF NOT EXISTS idx_jobs_target_created ON jobs(target_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_type ON jobs(status, type);
+CREATE INDEX IF NOT EXISTS idx_commands_job ON node_commands(job_id);
 CREATE INDEX IF NOT EXISTS idx_commands_node_status ON node_commands(node_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_assignments_domain ON node_assignments(domain_id);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);

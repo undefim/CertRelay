@@ -29,6 +29,25 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.db.execute("INSERT INTO node_assignments (id, node_id, domain_id, created_at, updated_at) VALUES ('a', 'n', 'd', ?, ?)", (now, now))
         self.bundle = DomainBundle(Path('/unused'), Path('/unused'), 'new-sha', to_iso(utc_now() + timedelta(days=90)), Path(self.tmp.name) / 'bundle')
 
+    async def test_prune_history_preserves_recent_and_running_work(self):
+        from app.scheduler import prune_history
+
+        old = to_iso(utc_now() - timedelta(days=40))
+        yesterday = to_iso(utc_now() - timedelta(days=2))
+        running = create_job(self.db, self.hub, "renew", "d")
+        completed = create_job(self.db, self.hub, "deploy", "n")
+        finish_job(self.db, self.hub, completed["id"])
+        self.db.execute("UPDATE jobs SET updated_at = ?, ended_at = ?", (old, old))
+        self.db.execute("UPDATE events SET created_at = ?", (old,))
+        heartbeat = self.hub.publish("node_heartbeat", "info", "Heartbeat")
+        self.db.execute("UPDATE events SET created_at = ? WHERE id = ?", (yesterday, heartbeat["id"]))
+        recent = self.hub.publish("job_started", "info", "New job")
+
+        prune_history(self.db, 14, 30)
+
+        self.assertEqual(self.db.query_all("SELECT id FROM jobs"), [{"id": running["id"]}])
+        self.assertEqual(self.db.query_all("SELECT id FROM events"), [{"id": recent["id"]}])
+
     async def test_issue_and_queue_offline_node_once(self):
         with patch('app.scheduler.run_domain_script', new_callable=AsyncMock, return_value=self.bundle) as run:
             await reconcile(self.app)
