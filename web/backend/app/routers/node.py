@@ -173,19 +173,25 @@ async def certificate_bundle(
     bundle = None
     try:
         bundle = await asyncio.to_thread(extract_domain_bundle, config, settings, assigned_domain["domain"])
+        if not assigned_domain.get("cert_sha256") or bundle.sha256 != assigned_domain["cert_sha256"]:
+            raise HTTPException(status_code=503, detail={"error": "Certificate is not published yet"})
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             _add_bytes_to_archive(archive, "fullchain.pem", bundle.chain_file.read_bytes())
             _add_bytes_to_archive(archive, "privkey.pem", bundle.key_file.read_bytes())
             _add_bytes_to_archive(archive, "cert.sha256", f"{bundle.sha256}\n".encode("utf-8"))
         payload = buffer.getvalue()
+    except BlockingIOError as exc:
+        raise HTTPException(status_code=503, detail={"error": "Certificate operation in progress; retry shortly"}) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail={"error": "Certificate bundle is not available"}) from exc
     finally:
         cleanup_bundle(bundle)
 
     return Response(
         content=payload,
         media_type="application/gzip",
-        headers={"Content-Disposition": f'attachment; filename="{domain}.tar.gz"'},
+        headers={"Content-Disposition": f'attachment; filename="{domain}.tar.gz"', "Cache-Control": "no-store"},
     )
 
 

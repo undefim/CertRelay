@@ -414,12 +414,17 @@ process_domain() {
     local key_file="${staging_dir}/privkey.pem"
     local chain_file="${staging_dir}/fullchain.pem"
 
-    "${acme_bin}" \
-        --install-cert \
-        -d "*.${domain}" \
-        --home "${ACME_HOME}" \
-        --key-file   "${key_file}" \
-        --fullchain-file "${chain_file}" 2>&1 | tee -a "${LOG_FILE}"
+    local acme_dir name suffix
+    for suffix in _ecc ""; do
+        for name in "*.${domain}" "${domain}"; do
+            acme_dir="${ACME_HOME}/${name}${suffix}"
+            if [[ -s "${acme_dir}/${name}.key" && -s "${acme_dir}/fullchain.cer" ]]; then
+                install -m 600 "${acme_dir}/${name}.key" "${key_file}" &&
+                    install -m 644 "${acme_dir}/fullchain.cer" "${chain_file}" || return 1
+                break 2
+            fi
+        done
+    done
 
     if [[ ! -s "${key_file}" ]] || [[ ! -s "${chain_file}" ]]; then
         log "ERROR" "[${domain}] 证书文件提取失败或为空"
