@@ -249,7 +249,9 @@ resolve_domain_names_from_ids() {
         fi
     done
 
-    printf '%s\n' "${result[@]}"
+    if (( ${#result[@]} )); then
+        printf '%s\n' "${result[@]}"
+    fi
 }
 
 write_runtime_config_for_domains() {
