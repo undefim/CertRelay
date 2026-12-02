@@ -19,6 +19,8 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ReadWritePaths=-/etc/ssl/certs/acme -/etc/nginx/ssl /var/log -/var/lib/nginx -/var/cache/nginx
+# nginx -t opens the running service's PID file for writing.
+ReadWritePaths=-/run/nginx.pid -/run/nginx -/run/openresty.pid
 # The signed upgrade can atomically replace its executables and units.
 ReadWritePaths=/usr/local/bin /etc/systemd/system -/var/backups/cert-node-agent
 RestrictSUIDSGID=yes

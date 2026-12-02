@@ -293,17 +293,23 @@ prune_certificate_backups() {
 
 # 暂存与目标文件位于同一文件系统，确保逐文件原子替换。
 restore_certificate() {
-    local domain="$1" cert_dir transaction file
+    local domain="$1" cert_dir transaction file original destination
     cert_dir="${CERT_BASE_DIR}/${domain}"
     transaction="${cert_dir}/.deploy-pending"
     [[ -d "${transaction}" ]] || return 0
     for file in "${domain}.key" "${domain}.cer" cert.sha256; do
-        if [[ -e "${transaction}/old/${file}" || -L "${transaction}/old/${file}" ]]; then
+        original="${transaction}/old/${file}"
+        destination="${cert_dir}/${file}"
+        if [[ -e "${original}" || -L "${original}" ]]; then
+            # Files that were never replaced still share the original inode.
+            if [[ "${original}" -ef "${destination}" && ! -L "${original}" && ! -L "${destination}" ]]; then
+                continue
+            fi
             rm -f -- "${transaction}/restore" &&
-                ln -P -- "${transaction}/old/${file}" "${transaction}/restore" &&
-                mv -f -- "${transaction}/restore" "${cert_dir}/${file}" || return 1
+                ln -P -- "${original}" "${transaction}/restore" &&
+                mv -f -- "${transaction}/restore" "${destination}" || return 1
         else
-            rm -f -- "${cert_dir}/${file}" || return 1
+            rm -f -- "${destination}" || return 1
         fi
     done
     rm -rf -- "${transaction}"
