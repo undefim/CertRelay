@@ -16,7 +16,7 @@ CONFIG_FILE="/etc/default/cert-node"
 PULL_SCRIPT="/usr/local/bin/cert-node-pull.sh"
 TMP_ROOT="/tmp/ssl-node-agent"
 NODE_API_BASE_SUFFIX="/api/node/v1"
-AGENT_VERSION="2026.12.12.3"
+AGENT_VERSION="2026.12.13.1"
 PINNED_SIGNING_KEY="/etc/ssl-sync-agent.pub"
 CONFIGURE_SERVICE=0
 UPGRADE_PUBLIC_KEY=""
@@ -362,15 +362,52 @@ write_runtime_config_for_domains() {
     chmod 600 "${RUNTIME_CONFIG}"
 }
 
-use_transient_service() {
+# 输出 modern（≥236，可用 --wait/--pipe/--collect）或 legacy（更旧的 systemd，改用轮询）。
+# 返回 1 表示服务命令应留在节点服务的沙箱内执行。
+transient_service_mode() {
     [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]] || return 1
     local version
     version="$(systemctl --version 2>/dev/null)" || version=""
-    if [[ "$version" =~ ^systemd[[:space:]]+([0-9]+) ]] && (( BASH_REMATCH[1] >= 236 )); then
+    if [[ "$version" =~ ^systemd[[:space:]]+([0-9]+) ]]; then
+        if (( BASH_REMATCH[1] >= 236 )); then echo modern; else echo legacy; fi
         return 0
     fi
-    log "WARN" "systemd 版本低于 236 或无法检测，将在沙箱内执行服务命令，写入可能受限"
+    log "WARN" "无法识别 systemd 版本，将在沙箱内执行服务命令，写入可能受限"
     return 1
+}
+
+# 旧版 systemd 没有 --wait/--pipe/--collect：启动临时单元，轮询结束状态，从日志读取输出。
+run_transient_legacy() {
+    local cmd="$1" unit state code waited=0
+    unit="cert-sync-cmd-$$-${RANDOM}"
+    LEGACY_OUTPUT=""
+    if ! systemd-run --quiet --unit="${unit}" --property=RemainAfterExit=yes \
+        --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
+        /bin/bash -c "${cmd//\$/\$\$}" </dev/null >/dev/null 2>&1; then
+        LEGACY_OUTPUT="systemd-run 无法启动临时服务"
+        return 125
+    fi
+    while :; do
+        state="$(systemctl show -p SubState "${unit}" 2>/dev/null)" || state=""
+        state="${state#SubState=}"
+        [[ "${state}" == exited || "${state}" == failed ]] && break
+        if (( waited >= 240 )); then
+            systemctl kill "${unit}" >/dev/null 2>&1 || true
+            LEGACY_OUTPUT="服务命令执行超过 2 分钟，已终止"
+            systemctl stop "${unit}" >/dev/null 2>&1 || true
+            systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
+            return 124
+        fi
+        waited=$((waited + 1))
+        sleep 0.5
+    done
+    code="$(systemctl show -p ExecMainStatus "${unit}" 2>/dev/null)" || code=""
+    code="${code#ExecMainStatus=}"
+    [[ "${code}" =~ ^[0-9]+$ ]] || code=1
+    LEGACY_OUTPUT="$(journalctl -q -u "${unit}" -o cat --no-pager 2>/dev/null)" || LEGACY_OUTPUT=""
+    systemctl stop "${unit}" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
+    return "${code}"
 }
 
 run_logged_cmd() {
@@ -379,7 +416,12 @@ run_logged_cmd() {
     local output
     local status=0
 
-    if use_transient_service; then
+    local mode
+    mode="$(transient_service_mode)" || mode=""
+    if [[ "${mode}" == legacy ]]; then
+        run_transient_legacy "${cmd}" || status=$?
+        output="${LEGACY_OUTPUT}"
+    elif [[ "${mode}" == modern ]]; then
         output="$(systemd-run --quiet --wait --pipe --collect \
             --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
             --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \

@@ -147,15 +147,52 @@ tail_cmd_output() {
     printf '%s\n' "${output}" | tail -n 20
 }
 
-use_transient_service() {
+# 输出 modern（≥236，可用 --wait/--pipe/--collect）或 legacy（更旧的 systemd，改用轮询）。
+# 返回 1 表示服务命令应留在节点服务的沙箱内执行。
+transient_service_mode() {
     [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]] || return 1
     local version
     version="$(systemctl --version 2>/dev/null)" || version=""
-    if [[ "$version" =~ ^systemd[[:space:]]+([0-9]+) ]] && (( BASH_REMATCH[1] >= 236 )); then
+    if [[ "$version" =~ ^systemd[[:space:]]+([0-9]+) ]]; then
+        if (( BASH_REMATCH[1] >= 236 )); then echo modern; else echo legacy; fi
         return 0
     fi
-    log "WARN" "systemd 版本低于 236 或无法检测，将在沙箱内执行服务命令，写入可能受限"
+    log "WARN" "无法识别 systemd 版本，将在沙箱内执行服务命令，写入可能受限"
     return 1
+}
+
+# 旧版 systemd 没有 --wait/--pipe/--collect：启动临时单元，轮询结束状态，从日志读取输出。
+run_transient_legacy() {
+    local cmd="$1" unit state code waited=0
+    unit="cert-sync-cmd-$$-${RANDOM}"
+    LEGACY_OUTPUT=""
+    if ! systemd-run --quiet --unit="${unit}" --property=RemainAfterExit=yes \
+        --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
+        /bin/bash -c "${cmd//\$/\$\$}" </dev/null >/dev/null 2>&1; then
+        LEGACY_OUTPUT="systemd-run 无法启动临时服务"
+        return 125
+    fi
+    while :; do
+        state="$(systemctl show -p SubState "${unit}" 2>/dev/null)" || state=""
+        state="${state#SubState=}"
+        [[ "${state}" == exited || "${state}" == failed ]] && break
+        if (( waited >= 240 )); then
+            systemctl kill "${unit}" >/dev/null 2>&1 || true
+            LEGACY_OUTPUT="服务命令执行超过 2 分钟，已终止"
+            systemctl stop "${unit}" >/dev/null 2>&1 || true
+            systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
+            return 124
+        fi
+        waited=$((waited + 1))
+        sleep 0.5
+    done
+    code="$(systemctl show -p ExecMainStatus "${unit}" 2>/dev/null)" || code=""
+    code="${code#ExecMainStatus=}"
+    [[ "${code}" =~ ^[0-9]+$ ]] || code=1
+    LEGACY_OUTPUT="$(journalctl -q -u "${unit}" -o cat --no-pager 2>/dev/null)" || LEGACY_OUTPUT=""
+    systemctl stop "${unit}" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
+    return "${code}"
 }
 
 run_service_cmd() {
@@ -163,7 +200,12 @@ run_service_cmd() {
     local cmd="$2"
     local output status=0
 
-    if use_transient_service; then
+    local mode
+    mode="$(transient_service_mode)" || mode=""
+    if [[ "${mode}" == legacy ]]; then
+        run_transient_legacy "${cmd}" || status=$?
+        output="${LEGACY_OUTPUT}"
+    elif [[ "${mode}" == modern ]]; then
         output="$(systemd-run --quiet --wait --pipe --collect \
             --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
             --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
@@ -448,7 +490,7 @@ cleanup_run() {
 
 # ── 5. 处理单个域名 ───────────────────────────────────────────────────────────
 # 返回值:
-#   0 = 已更新（需要 reload）
+#   0 = 已暂存（等待统一校验和重载）
 #   2 = 无变化（SHA256 一致，跳过）
 #   1 = 错误
 copy_local_backup() {
@@ -559,29 +601,75 @@ process_domain() {
         return 1
     fi
 
-    log "INFO" "[${domain}] 校验证书并重载服务"
+    # 先暂存，所有域名处理完后统一校验和重载一次。
+    STAGED_DOMAINS+=("${domain}")
+    STAGED_SHA+=("${remote_sha256}")
+    STAGED_EXPIRY+=("${cert_expiry}")
+    return 0
+}
+
+# 对一批已暂存的域名只执行一次校验和重载；失败时全部恢复。
+apply_staged() {
     local -x CERT_SYNC_CHANGED_DOMAINS
-    printf -v CERT_SYNC_CHANGED_DOMAINS '%s\n' "${domain}"
-    if ! run_service_cmd "服务校验" "${SERVICE_TEST_CMD}" ||
-        ! run_service_cmd "服务重载" "${SERVICE_RELOAD_CMD}"; then
-        local detail
-        detail="$(tail_cmd_output "${LAST_CMD_OUTPUT}")"
-        log "ERROR" "[${domain}] 服务命令失败，正在恢复更新前的证书"
-        restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
-        send_tg_msg "🚨 [ERROR] [${NODE_NAME}] ${domain} 服务命令失败" "${detail}"
-        return 1
+    printf -v CERT_SYNC_CHANGED_DOMAINS '%s\n' "$@"
+    log "INFO" "校验证书并重载服务（${#} 个域名）"
+    if run_service_cmd "服务校验" "${SERVICE_TEST_CMD}" &&
+        run_service_cmd "服务重载" "${SERVICE_RELOAD_CMD}"; then
+        return 0
     fi
+    local domain
+    for domain in "$@"; do
+        restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
+    done
+    return 1
+}
+
+commit_staged() {
+    local index="$1" domain="${STAGED_DOMAINS[$1]}"
     if ! commit_certificate "${domain}"; then
         log "ERROR" "[${domain}] 无法提交同步标记，下次重新部署"
         return 1
     fi
-    cleanup_tmp "${tmp_dir}"
-    log "INFO" "[${domain}] 服务重载成功，已提交证书。到期: ${cert_expiry}"
-
-    # 把域名和到期时间传出去（通过全局数组）
+    cleanup_tmp "${RUN_TMP}/${domain}"
+    log "INFO" "[${domain}] 服务重载成功，已提交证书。到期: ${STAGED_EXPIRY[$index]}"
     UPDATED_DOMAINS+=("${domain}")
-    UPDATED_EXPIRY+=("${cert_expiry}")
-    return 0
+    UPDATED_EXPIRY+=("${STAGED_EXPIRY[$index]}")
+}
+
+report_service_failure() {
+    local domain="$1" detail
+    detail="$(tail_cmd_output "${LAST_CMD_OUTPUT}")"
+    log "ERROR" "[${domain}] 服务命令失败，已恢复更新前的证书"
+    send_tg_msg "🚨 [ERROR] [${NODE_NAME}] ${domain} 服务命令失败" "${detail}"
+}
+
+# 统一部署已暂存的域名，失败的域名记入 DEPLOY_FAILED。
+deploy_staged() {
+    local i domain
+    (( ${#STAGED_DOMAINS[@]} > 0 )) || return 0
+    if apply_staged "${STAGED_DOMAINS[@]}"; then
+        for i in "${!STAGED_DOMAINS[@]}"; do
+            commit_staged "${i}" || DEPLOY_FAILED+=("${STAGED_DOMAINS[$i]}")
+        done
+        return 0
+    fi
+    if (( ${#STAGED_DOMAINS[@]} == 1 )); then
+        report_service_failure "${STAGED_DOMAINS[0]}"
+        DEPLOY_FAILED+=("${STAGED_DOMAINS[0]}")
+        return 0
+    fi
+    # 批量失败时逐个重试，只让有问题的证书失败。
+    log "WARN" "批量校验或重载失败，逐个域名重试以定位问题证书"
+    for i in "${!STAGED_DOMAINS[@]}"; do
+        domain="${STAGED_DOMAINS[$i]}"
+        if stage_certificate "${domain}" "${RUN_TMP}/${domain}" "${STAGED_SHA[$i]}" "${CERT_BASE_DIR}/${domain}" &&
+            apply_staged "${domain}"; then
+            commit_staged "${i}" || DEPLOY_FAILED+=("${domain}")
+        else
+            report_service_failure "${domain}"
+            DEPLOY_FAILED+=("${domain}")
+        fi
+    done
 }
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
@@ -602,6 +690,10 @@ main() {
     # 全局结果跟踪
     UPDATED_DOMAINS=()
     UPDATED_EXPIRY=()
+    STAGED_DOMAINS=()
+    STAGED_SHA=()
+    STAGED_EXPIRY=()
+    DEPLOY_FAILED=()
     local failed_domains=()
     local skipped=0
 
@@ -609,11 +701,14 @@ main() {
         local rc=0
         process_domain "${domain}" || rc=$?   # || 防止 set -e 在返回非零时提前退出
         case ${rc} in
-            0) :;; # 已更新，记录在 UPDATED_DOMAINS
+            0) :;; # 已暂存，稍后统一重载
             2) (( skipped++ )) || true;;
             *) failed_domains+=("${domain}");;
         esac
     done
+    DEPLOYING=1
+    deploy_staged
+    failed_domains+=(${DEPLOY_FAILED[@]+"${DEPLOY_FAILED[@]}"})
 
     if [[ ${#UPDATED_DOMAINS[@]} -gt 0 || ${#failed_domains[@]} -gt 0 ]]; then
         local i update_list=""
@@ -641,10 +736,30 @@ on_unexpected_error() {
 }
 trap 'on_unexpected_error "$?" "$LINENO"' ERR
 
+# 收到停止信号时，先用一次重载提交已暂存的证书，保留已完成的工作（#40）。
+on_terminate() {
+    local status="$1" domain staged
+    trap - TERM INT
+    if [[ ${LOCK_ACQUIRED} == 1 && ${DEPLOYING} == 0 && ${#STAGED_DOMAINS[@]} -gt 0 ]]; then
+        DEPLOYING=1
+        for domain in "${DOMAINS[@]}"; do
+            staged=0
+            [[ " ${STAGED_DOMAINS[*]} " == *" ${domain} "* ]] && staged=1
+            # 被中断的域名可能已部分替换文件，先恢复，避免带着它去重载。
+            (( staged )) || restore_certificate "${domain}" || log "ERROR" "[${domain}] 证书恢复失败"
+        done
+        log "WARN" "收到停止信号，先提交已暂存的 ${#STAGED_DOMAINS[@]} 个域名"
+        deploy_staged || true
+    fi
+    exit "${status}"
+}
+
 RUN_TMP=""
 LOCK_ACQUIRED=0
+DEPLOYING=0
+STAGED_DOMAINS=()
 trap cleanup_run EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
+trap 'on_terminate 143' TERM
+trap 'on_terminate 130' INT
 
 main "$@"
