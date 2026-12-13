@@ -1,6 +1,6 @@
 import { lazy, Suspense } from "react";
 import { Loader2 } from "lucide-react";
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { createBrowserRouter, RouterProvider, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { ThemeProvider } from "./components/ThemeProvider";
 import { AuthProvider, useAuth } from "./components/AuthProvider";
@@ -13,16 +13,15 @@ import { api } from "./lib/api";
 import type { AuthStatus } from "./types/api";
 
 // Pages
-const Login = lazy(() => import("./pages/Login").then(module => ({ default: module.Login })));
-const Setup = lazy(() => import("./pages/Setup").then(module => ({ default: module.Setup })));
-const Dashboard = lazy(() => import("./pages/Dashboard").then(module => ({ default: module.Dashboard })));
-const Domains = lazy(() => import("./pages/Domains").then(module => ({ default: module.Domains })));
-const Nodes = lazy(() => import("./pages/Nodes").then(module => ({ default: module.Nodes })));
-const NodeDetail = lazy(() => import("./pages/NodeDetail").then(module => ({ default: module.NodeDetail })));
-const DnsChannels = lazy(() => import("./pages/DnsChannels").then(module => ({ default: module.DnsChannels })));
-const Jobs = lazy(() => import("./pages/Jobs").then(module => ({ default: module.Jobs })));
-const Settings = lazy(() => import("./pages/Settings").then(module => ({ default: module.Settings })));
-
+const Login = lazy(() => import("./pages/Login").then((module) => ({ default: module.Login })));
+const Setup = lazy(() => import("./pages/Setup").then((module) => ({ default: module.Setup })));
+const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
+const Domains = lazy(() => import("./pages/Domains").then((module) => ({ default: module.Domains })));
+const Nodes = lazy(() => import("./pages/Nodes").then((module) => ({ default: module.Nodes })));
+const NodeDetail = lazy(() => import("./pages/NodeDetail").then((module) => ({ default: module.NodeDetail })));
+const DnsChannels = lazy(() => import("./pages/DnsChannels").then((module) => ({ default: module.DnsChannels })));
+const Jobs = lazy(() => import("./pages/Jobs").then((module) => ({ default: module.Jobs })));
+const Settings = lazy(() => import("./pages/Settings").then((module) => ({ default: module.Settings })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -82,23 +81,34 @@ function AuthBootstrapGate() {
 
   return (
     <Suspense fallback={<BootSplash label={t("common.loading")} />}>
-    <Routes>
-      <Route path="/login" element={<Login />} />
-      <Route path="/setup" element={<Setup />} />
-      <Route element={<Layout />}>
-        <Route path="/" element={<Dashboard />} />
-        <Route path="/domains" element={<Domains />} />
-        <Route path="/nodes" element={<Nodes />} />
-        <Route path="/nodes/:id" element={<NodeDetail />} />
-        <Route path="/dns-channels" element={<DnsChannels />} />
-        <Route path="/jobs" element={<Jobs />} />
-        <Route path="/settings" element={<Settings />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Route>
-    </Routes>
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="/setup" element={<Setup />} />
+        <Route element={<Layout />}>
+          <Route path="/" element={<Dashboard />} />
+          <Route path="/domains" element={<Domains />} />
+          <Route path="/nodes" element={<Nodes />} />
+          <Route path="/nodes/:id" element={<NodeDetail />} />
+          <Route path="/dns-channels" element={<DnsChannels />} />
+          <Route path="/jobs" element={<Jobs />} />
+          <Route path="/settings" element={<Settings />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+      </Routes>
     </Suspense>
   );
 }
+
+const router = createBrowserRouter([
+  {
+    path: "*",
+    element: (
+      <AuthProvider>
+        <AuthBootstrapGate />
+      </AuthProvider>
+    ),
+  },
+]);
 
 export default function App() {
   return (
@@ -106,11 +116,7 @@ export default function App() {
       <QueryClientProvider client={queryClient}>
         <LocaleProvider>
           <TooltipProvider>
-            <BrowserRouter>
-              <AuthProvider>
-                <AuthBootstrapGate />
-              </AuthProvider>
-            </BrowserRouter>
+            <RouterProvider router={router} />
             <Toaster />
           </TooltipProvider>
         </LocaleProvider>

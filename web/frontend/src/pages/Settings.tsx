@@ -1,3 +1,4 @@
+import { useBlocker } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import type { AuthAccount, BackupPayload, Settings as SettingsType } from "../types/api";
@@ -6,7 +7,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "../components/ui/dialog";
 import { toast } from "sonner";
 import { useForm, useWatch } from "react-hook-form";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
@@ -16,7 +24,31 @@ import { useAuth } from "../components/AuthProvider";
 import { EmptyState, Page, RefreshWarning } from "../components/Page";
 import { Skeleton } from "../components/ui/skeleton";
 
+const settingsDefaults: SettingsType = {
+  webdav: { url: "", auth: "" },
+  telegram: { botToken: "", chatId: "" },
+  acme: {
+    acmeHome: "",
+    stagingBase: "/tmp/acme_staging",
+    defaultRenewDays: 30,
+    defaultCa: "letsencrypt",
+    accountEmail: "",
+  },
+  node: { publicBaseUrl: "", batchSize: 3 },
+};
+
+/** Fill fields an older server omits, so loading settings never marks the form as edited. */
+function withDefaults(settings: SettingsType): SettingsType {
+  return {
+    webdav: { ...settingsDefaults.webdav, ...settings.webdav },
+    telegram: { ...settingsDefaults.telegram, ...settings.telegram },
+    acme: { ...settingsDefaults.acme, ...settings.acme },
+    node: { ...settingsDefaults.node, ...settings.node },
+  };
+}
+
 export function Settings() {
+  const [section, setSection] = useState("general");
   const { replaceToken } = useAuth();
   const queryClient = useQueryClient();
   const { language, setLanguage, t } = useI18n();
@@ -27,72 +59,102 @@ export function Settings() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
 
-  const { data: settings, isLoading, isError, isFetching, refetch } = useQuery<SettingsType>({
-    queryKey: ['settings'],
-    queryFn: () => api.get('/admin/settings'),
+  const {
+    data: settings,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = useQuery<SettingsType>({
+    queryKey: ["settings"],
+    queryFn: () => api.get("/admin/settings"),
+  });
+  const snapshot = useQuery<{
+    enabled: boolean;
+    intervalHours: number;
+    keep: number;
+    lastSuccess?: string;
+    error?: string;
+    file?: string;
+  }>({
+    queryKey: ["backup-status"],
+    queryFn: () => api.get("/admin/backup/status"),
+    refetchInterval: 60000,
   });
   const { data: account } = useQuery<AuthAccount>({
-    queryKey: ['auth-account'],
-    queryFn: () => api.get('/auth/account'),
+    queryKey: ["auth-account"],
+    queryFn: () => api.get("/auth/account"),
   });
 
-  const form = useForm<SettingsType>({
-    defaultValues: {
-      webdav: { url: '', auth: '' },
-      telegram: { botToken: '', chatId: '' },
-      acme: { acmeHome: '', stagingBase: '/tmp/acme_staging', defaultRenewDays: 30, defaultCa: 'letsencrypt', accountEmail: '' },
-      node: { publicBaseUrl: '' }
-    }
-  });
+  const form = useForm<SettingsType>({ defaultValues: settingsDefaults });
   const selectedAcmeCa = useWatch({ control: form.control, name: "acme.defaultCa" });
   const acmeCaLabel = selectedAcmeCa === "zerossl" ? t("settings.caZeroSsl") : t("settings.caLetsEncrypt");
   const languageLabel = language === "zh-CN" ? t("language.zh") : t("language.en");
 
+  const dirty = form.formState.isDirty;
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      dirty && currentLocation.pathname !== nextLocation.pathname && nextLocation.pathname !== "/login",
+  );
+  const appliedSettings = useRef<SettingsType | undefined>(undefined);
   useEffect(() => {
-    if (settings) {
-      form.reset(settings);
+    if (!settings || dirty || appliedSettings.current === settings) return;
+    appliedSettings.current = settings;
+    form.reset(withDefaults(settings));
+  }, [settings, form, dirty]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
     }
-  }, [settings, form]);
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
   const updateMutation = useMutation({
-    mutationFn: (data: SettingsType) => api.patch('/admin/settings', data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['settings'] });
+    mutationFn: (data: SettingsType) => api.patch("/admin/settings", data),
+    onSuccess: (_, saved) => {
+      queryClient.setQueryData(["settings"], saved);
+      form.reset(withDefaults(saved));
+      queryClient.invalidateQueries({ queryKey: ["settings"] });
       toast.success(t("settings.saved"));
     },
-    onError: (err: unknown) => toast.error((err as Error).message || t("settings.saveFailed"))
+    onError: (err: unknown) => toast.error((err as Error).message || t("settings.saveFailed")),
   });
 
   const testWebDavMutation = useMutation({
-    mutationFn: (payload: SettingsType["webdav"]) => api.post('/admin/settings/webdav/test', payload),
+    mutationFn: (payload: SettingsType["webdav"]) => api.post("/admin/settings/webdav/test", payload),
     onSuccess: () => toast.success(t("settings.webdavOk")),
-    onError: (err: unknown) => toast.error(t("settings.webdavFailed", { message: (err as Error).message }))
+    onError: (err: unknown) => toast.error(t("settings.webdavFailed", { message: (err as Error).message })),
   });
 
   const testTgMutation = useMutation({
-    mutationFn: (payload: SettingsType["telegram"]) => api.post('/admin/settings/telegram/test', payload),
+    mutationFn: (payload: SettingsType["telegram"]) => api.post("/admin/settings/telegram/test", payload),
     onSuccess: () => toast.success(t("settings.telegramOk")),
-    onError: (err: unknown) => toast.error(t("settings.telegramFailed", { message: (err as Error).message }))
+    onError: (err: unknown) => toast.error(t("settings.telegramFailed", { message: (err as Error).message })),
   });
 
   const restoreMutation = useMutation({
-    mutationFn: (payload: BackupPayload) => api.post('/admin/backup/restore', payload),
+    mutationFn: (payload: BackupPayload) => api.post("/admin/backup/restore", payload),
     onSuccess: async () => {
       await queryClient.invalidateQueries();
       toast.success(t("settings.restoreSuccess"));
       setPendingRestore(null);
     },
-    onError: (err: unknown) => toast.error(t("settings.restoreFailed", { message: (err as Error).message }))
+    onError: (err: unknown) => toast.error(t("settings.restoreFailed", { message: (err as Error).message })),
   });
   const updateAccountMutation = useMutation({
-    mutationFn: (payload: { username: string; currentPassword: string; newPassword: string }) => api.patch<AuthAccount & { token: string }>('/auth/account', payload),
+    mutationFn: (payload: { username: string; currentPassword: string; newPassword: string }) =>
+      api.patch<AuthAccount & { token: string }>("/auth/account", payload),
     onSuccess: async (data) => {
       replaceToken(data.token);
       setAccountUsernameDraft(data.username);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmNewPassword("");
-      await queryClient.invalidateQueries({ queryKey: ['auth-account'] });
+      await queryClient.invalidateQueries({ queryKey: ["auth-account"] });
       toast.success(t("settings.accountUpdated"));
     },
     onError: (err: unknown) => toast.error(t("settings.accountUpdateFailed", { message: (err as Error).message })),
@@ -104,11 +166,11 @@ export function Settings() {
 
   const downloadBackup = async () => {
     try {
-      const { blob, fileName } = await api.downloadJson('/admin/backup');
+      const { blob, fileName } = await api.downloadJson("/admin/backup");
       const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
+      const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = fileName || `ssl-sync-backup-${new Date().toISOString().replaceAll(':', '-')}.json`;
+      anchor.download = fileName || `ssl-sync-backup-${new Date().toISOString().replaceAll(":", "-")}.json`;
       document.body.appendChild(anchor);
       anchor.click();
       document.body.removeChild(anchor);
@@ -181,7 +243,11 @@ export function Settings() {
       <Page title={t("settings.title")} className="max-w-3xl">
         <EmptyState
           title={t("settings.loadFailed")}
-          action={<Button variant="outline" onClick={() => void refetch()}>{t("common.retry")}</Button>}
+          action={
+            <Button variant="outline" onClick={() => void refetch()}>
+              {t("common.retry")}
+            </Button>
+          }
         />
       </Page>
     );
@@ -206,204 +272,355 @@ export function Settings() {
   };
 
   return (
-    <Page title={t("settings.title")} className="max-w-3xl">
+    <Page title={t("settings.title")} className="max-w-5xl">
       {isError && <RefreshWarning isFetching={isFetching} onRetry={() => void refetch()} />}
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2"><Languages className="size-4 text-primary" /> {t("settings.interface")}</CardTitle>
-          <CardDescription>{t("settings.interfaceDescription")}</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-2">
-          <Label htmlFor="language">{t("settings.language")}</Label>
-          <Select value={language} onValueChange={(value) => setLanguage(value as Language)}>
-            <SelectTrigger id="language" className="w-full sm:w-[220px]">
-              <SelectValue>{languageLabel}</SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="zh-CN">{t("language.zh")}</SelectItem>
-              <SelectItem value="en-US">{t("language.en")}</SelectItem>
-            </SelectContent>
-          </Select>
-          <p className="text-sm text-muted-foreground">{t("settings.languageDescription")}</p>
-          <div className="grid gap-2 pt-4">
-            <Label htmlFor="node.publicBaseUrl">{t("settings.nodePublicBaseUrl")}</Label>
-            <Input
-              id="node.publicBaseUrl"
-              placeholder="https://ssl.example.com"
-              {...form.register('node.publicBaseUrl')}
-            />
-            <p className="text-sm text-muted-foreground">{t("settings.nodePublicBaseUrlDescription")}</p>
+      <div className="settings-layout">
+        <nav className="settings-index" aria-label={t("settings.title")}>
+          {[
+            ["general", t("ui.general")],
+            ["services", t("ui.services")],
+            ["account", t("settings.account")],
+            ["backup", t("settings.backup")],
+          ].map(([value, label]) => (
+            <button key={value} type="button" aria-pressed={section === value} onClick={() => setSection(value)}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="min-w-0">
+          <div hidden={section !== "account"}>
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Shield className="size-4 text-primary" /> {t("settings.account")}
+                </CardTitle>
+                <CardDescription>{t("settings.accountDescription")}</CardDescription>
+              </CardHeader>
+              <CardContent className="grid gap-4">
+                <div className="grid gap-2">
+                  <Label htmlFor="account.username">{t("settings.currentUsername")}</Label>
+                  <Input
+                    id="account.username"
+                    value={accountUsername}
+                    onChange={(e) => setAccountUsernameDraft(e.target.value)}
+                    autoComplete="username"
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="account.currentPassword">{t("settings.currentPassword")}</Label>
+                  <Input
+                    id="account.currentPassword"
+                    type="password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    autoComplete="current-password"
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="account.newPassword">{t("settings.newPassword")}</Label>
+                  <Input
+                    id="account.newPassword"
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="account.confirmNewPassword">{t("settings.confirmNewPassword")}</Label>
+                  <Input
+                    id="account.confirmNewPassword"
+                    type="password"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                  <p className="text-sm text-muted-foreground">{t("settings.newPasswordHint")}</p>
+                </div>
+              </CardContent>
+              <CardFooter className="flex justify-end">
+                <Button
+                  className="w-full sm:w-auto"
+                  type="button"
+                  onClick={submitAccountUpdate}
+                  disabled={updateAccountMutation.isPending}
+                >
+                  <Save className="size-4" />{" "}
+                  {updateAccountMutation.isPending ? t("common.saving") : t("settings.updateAccount")}
+                </Button>
+              </CardFooter>
+            </Card>
           </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2"><Shield className="size-4 text-primary" /> {t("settings.account")}</CardTitle>
-          <CardDescription>{t("settings.accountDescription")}</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4">
-          <div className="grid gap-2">
-              <Label htmlFor="account.username">{t("settings.currentUsername")}</Label>
-              <Input
-                id="account.username"
-                value={accountUsername}
-                onChange={(e) => setAccountUsernameDraft(e.target.value)}
-                autoComplete="username"
-              />
+          <div hidden={section !== "backup"}>
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <HardDrive className="size-4 text-primary" /> {t("settings.backup")}
+                </CardTitle>
+                <CardDescription>{t("settings.backupDescription")}</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={onRestoreFileChange}
+                />
+                <div className="space-y-1 border-b pb-4 text-sm">
+                  <p className="font-medium">{t("backup.encrypted")}</p>
+                  {snapshot.isError ? (
+                    <button type="button" onClick={() => void snapshot.refetch()}>
+                      {t("common.retry")}
+                    </button>
+                  ) : !snapshot.data ? (
+                    <Skeleton className="h-5 w-48" />
+                  ) : snapshot.data.enabled ? (
+                    <>
+                      <p>{t("backup.policy", { hours: snapshot.data.intervalHours, keep: snapshot.data.keep })}</p>
+                      <p className="text-muted-foreground">
+                        {snapshot.data.lastSuccess
+                          ? t("backup.success", { time: new Date(snapshot.data.lastSuccess).toLocaleString(language) })
+                          : t("backup.none")}
+                      </p>
+                      {snapshot.data.error && (
+                        <p className="text-destructive">
+                          {t("backup.failed")} · {snapshot.data.error}
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="text-muted-foreground">{t("backup.disabled")}</p>
+                  )}
+                </div>
+                <p className="text-sm text-muted-foreground">{t("settings.backupHint")}</p>
+              </CardContent>
+              <CardFooter className="flex flex-col sm:flex-row justify-between gap-2">
+                <Button className="w-full sm:w-auto" variant="outline" type="button" onClick={downloadBackup}>
+                  <Download className="size-4" /> {t("settings.downloadBackup")}
+                </Button>
+                <Button className="w-full sm:w-auto" type="button" disabled={dirty} onClick={onPickRestoreFile}>
+                  <Upload className="size-4" /> {t("settings.restoreBackup")}
+                </Button>
+              </CardFooter>
+            </Card>
           </div>
-          <div className="grid gap-2">
-            <Label htmlFor="account.currentPassword">{t("settings.currentPassword")}</Label>
-            <Input
-              id="account.currentPassword"
-              type="password"
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              autoComplete="current-password"
-            />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="account.newPassword">{t("settings.newPassword")}</Label>
-            <Input
-              id="account.newPassword"
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              autoComplete="new-password"
-            />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="account.confirmNewPassword">{t("settings.confirmNewPassword")}</Label>
-            <Input
-              id="account.confirmNewPassword"
-              type="password"
-              value={confirmNewPassword}
-              onChange={(e) => setConfirmNewPassword(e.target.value)}
-              autoComplete="new-password"
-            />
-            <p className="text-sm text-muted-foreground">{t("settings.newPasswordHint")}</p>
-          </div>
-        </CardContent>
-        <CardFooter className="flex justify-end">
-          <Button className="w-full sm:w-auto" type="button" onClick={submitAccountUpdate} disabled={updateAccountMutation.isPending}>
-            <Save className="size-4" /> {updateAccountMutation.isPending ? t("common.saving") : t("settings.updateAccount")}
-          </Button>
-        </CardFooter>
-      </Card>
+          <form onSubmit={form.handleSubmit(onSubmit)} onInvalidCapture={() => setSection("general")}>
+            <fieldset disabled={updateMutation.isPending} className="min-w-0">
+              <div hidden={section !== "general"} className="settings-group space-y-5">
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                      <Languages className="size-4 text-primary" /> {t("settings.interface")}
+                    </CardTitle>
+                    <CardDescription>{t("settings.interfaceDescription")}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="grid gap-2">
+                    <Label htmlFor="language">{t("settings.language")}</Label>
+                    <Select value={language} onValueChange={(value) => setLanguage(value as Language)}>
+                      <SelectTrigger id="language" className="w-full sm:w-[220px]">
+                        <SelectValue>{languageLabel}</SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="zh-CN">{t("language.zh")}</SelectItem>
+                        <SelectItem value="en-US">{t("language.en")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-sm text-muted-foreground">{t("settings.languageDescription")}</p>
+                    <div className="grid gap-2 pt-4">
+                      <Label htmlFor="node.publicBaseUrl">{t("settings.nodePublicBaseUrl")}</Label>
+                      <Input
+                        id="node.publicBaseUrl"
+                        placeholder="https://ssl.example.com"
+                        {...form.register("node.publicBaseUrl")}
+                      />
+                      <p className="text-sm text-muted-foreground">{t("settings.nodePublicBaseUrlDescription")}</p>
+                    </div>
+                    <div className="grid gap-2 pt-4">
+                      <Label htmlFor="node.batchSize">{t("settings.batchSize")}</Label>
+                      <Input
+                        id="node.batchSize"
+                        type="number"
+                        min={1}
+                        max={100}
+                        required
+                        {...form.register("node.batchSize", { valueAsNumber: true })}
+                      />
+                      <p className="text-sm text-muted-foreground">{t("settings.batchHint")}</p>
+                    </div>
+                  </CardContent>
+                </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2"><HardDrive className="size-4 text-primary" /> {t("settings.backup")}</CardTitle>
-          <CardDescription>{t("settings.backupDescription")}</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="application/json,.json"
-            className="hidden"
-            onChange={onRestoreFileChange}
-          />
-          <p className="text-sm text-muted-foreground">{t("settings.backupHint")}</p>
-        </CardContent>
-        <CardFooter className="flex flex-col sm:flex-row justify-between gap-2">
-          <Button className="w-full sm:w-auto" variant="outline" type="button" onClick={downloadBackup}>
-            <Download className="size-4" /> {t("settings.downloadBackup")}
-          </Button>
-          <Button className="w-full sm:w-auto" type="button" onClick={onPickRestoreFile}>
-            <Upload className="size-4" /> {t("settings.restoreBackup")}
-          </Button>
-        </CardFooter>
-      </Card>
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                      <Terminal className="size-4 text-primary" /> {t("settings.acme")}
+                    </CardTitle>
+                    <CardDescription>{t("settings.acmeDescription")}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="grid gap-4">
+                    <div className="grid gap-2">
+                      <Label htmlFor="acme.acmeHome">{t("settings.acmeHome")}</Label>
+                      <Input id="acme.acmeHome" placeholder="/root/.acme.sh" {...form.register("acme.acmeHome")} />
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="acme.defaultCa">{t("settings.defaultCa")}</Label>
+                      <Select
+                        value={selectedAcmeCa || "letsencrypt"}
+                        onValueChange={(value) =>
+                          form.setValue("acme.defaultCa", value ?? "letsencrypt", { shouldDirty: true })
+                        }
+                      >
+                        <SelectTrigger id="acme.defaultCa" className="w-full sm:w-[240px]">
+                          <SelectValue>{acmeCaLabel}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="letsencrypt">{t("settings.caLetsEncrypt")}</SelectItem>
+                          <SelectItem value="zerossl">{t("settings.caZeroSsl")}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="acme.accountEmail">{t("settings.accountEmail")}</Label>
+                      <Input
+                        id="acme.accountEmail"
+                        placeholder="name@example.com"
+                        {...form.register("acme.accountEmail")}
+                      />
+                      <p className="text-sm text-muted-foreground">{t("settings.accountEmailHint")}</p>
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="acme.defaultRenewDays">{t("settings.renewDays")}</Label>
+                      <Input
+                        id="acme.defaultRenewDays"
+                        type="number"
+                        min={1}
+                        max={60}
+                        required
+                        {...form.register("acme.defaultRenewDays", { valueAsNumber: true })}
+                      />
+                    </div>
+                  </CardContent>
+                </Card>
+              </div>
+              <div hidden={section !== "services"} className="settings-group space-y-5">
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                      <HardDrive className="size-4 text-primary" /> {t("settings.webdav")}
+                    </CardTitle>
+                    <CardDescription>{t("settings.webdavDescription")}</CardDescription>
+                  </CardHeader>
+                  <CardContent className="grid gap-4">
+                    <div className="grid gap-2">
+                      <Label htmlFor="webdav.url">{t("settings.webdavUrl")}</Label>
+                      <Input
+                        id="webdav.url"
+                        placeholder="https://dav.example.com/certs"
+                        {...form.register("webdav.url")}
+                      />
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="webdav.auth">{t("settings.webdavAuth")}</Label>
+                      <Input
+                        id="webdav.auth"
+                        type="password"
+                        placeholder="admin:password123"
+                        {...form.register("webdav.auth")}
+                      />
+                    </div>
+                  </CardContent>
+                  <CardFooter className="flex flex-col sm:flex-row justify-between gap-2">
+                    <Button
+                      className="w-full sm:w-auto"
+                      variant="outline"
+                      type="button"
+                      onClick={() => testWebDavMutation.mutate(form.getValues("webdav"))}
+                      disabled={testWebDavMutation.isPending}
+                    >
+                      {testWebDavMutation.isPending ? t("common.testing") : t("settings.testConnection")}
+                    </Button>
+                  </CardFooter>
+                </Card>
 
-      <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-5">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2"><HardDrive className="size-4 text-primary" /> {t("settings.webdav")}</CardTitle>
-            <CardDescription>{t("settings.webdavDescription")}</CardDescription>
-          </CardHeader>
-          <CardContent className="grid gap-4">
-            <div className="grid gap-2">
-              <Label htmlFor="webdav.url">{t("settings.webdavUrl")}</Label>
-              <Input id="webdav.url" placeholder="https://dav.example.com/certs" {...form.register('webdav.url')} />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="webdav.auth">{t("settings.webdavAuth")}</Label>
-              <Input id="webdav.auth" type="password" placeholder="admin:password123" {...form.register('webdav.auth')} />
-            </div>
-          </CardContent>
-          <CardFooter className="flex flex-col sm:flex-row justify-between gap-2">
-            <Button className="w-full sm:w-auto" variant="outline" type="button" onClick={() => testWebDavMutation.mutate(form.getValues("webdav"))} disabled={testWebDavMutation.isPending}>
-              {testWebDavMutation.isPending ? t("common.testing") : t("settings.testConnection")}
-            </Button>
-          </CardFooter>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2"><Bell className="size-4 text-primary" /> {t("settings.telegram")}</CardTitle>
-            <CardDescription>{t("settings.telegramDescription")}</CardDescription>
-          </CardHeader>
-          <CardContent className="grid gap-4">
-            <div className="grid gap-2">
-              <Label htmlFor="telegram.botToken">{t("settings.botToken")}</Label>
-              <Input id="telegram.botToken" type="password" placeholder="123456789:ABCDefgh..." {...form.register('telegram.botToken')} />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="telegram.chatId">{t("settings.chatId")}</Label>
-              <Input id="telegram.chatId" placeholder="-10012345678" {...form.register('telegram.chatId')} />
-            </div>
-          </CardContent>
-          <CardFooter className="flex flex-col sm:flex-row justify-between gap-2">
-            <Button className="w-full sm:w-auto" variant="outline" type="button" onClick={() => testTgMutation.mutate(form.getValues("telegram"))} disabled={testTgMutation.isPending}>
-              {testTgMutation.isPending ? t("common.testing") : t("settings.testNotification")}
-            </Button>
-          </CardFooter>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2"><Terminal className="size-4 text-primary" /> {t("settings.acme")}</CardTitle>
-            <CardDescription>{t("settings.acmeDescription")}</CardDescription>
-          </CardHeader>
-          <CardContent className="grid gap-4">
-            <div className="grid gap-2">
-              <Label htmlFor="acme.acmeHome">{t("settings.acmeHome")}</Label>
-              <Input id="acme.acmeHome" placeholder="/root/.acme.sh" {...form.register('acme.acmeHome')} />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="acme.defaultCa">{t("settings.defaultCa")}</Label>
-              <Select value={selectedAcmeCa || "letsencrypt"} onValueChange={(value) => form.setValue("acme.defaultCa", value ?? "letsencrypt", { shouldDirty: true })}>
-                <SelectTrigger id="acme.defaultCa" className="w-full sm:w-[240px]">
-                  <SelectValue>{acmeCaLabel}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="letsencrypt">{t("settings.caLetsEncrypt")}</SelectItem>
-                  <SelectItem value="zerossl">{t("settings.caZeroSsl")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="acme.accountEmail">{t("settings.accountEmail")}</Label>
-              <Input id="acme.accountEmail" placeholder="name@example.com" {...form.register('acme.accountEmail')} />
-              <p className="text-sm text-muted-foreground">{t("settings.accountEmailHint")}</p>
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="acme.defaultRenewDays">{t("settings.renewDays")}</Label>
-              <Input id="acme.defaultRenewDays" type="number" {...form.register('acme.defaultRenewDays', { valueAsNumber: true })} />
-            </div>
-          </CardContent>
-        </Card>
-
-        <div className="flex flex-col justify-end gap-2 sm:flex-row">
-          <Button className="w-full sm:w-auto" type="button" variant="outline" onClick={() => form.reset(settings)}>{t("settings.discard")}</Button>
-          <Button className="w-full sm:w-auto" type="submit" disabled={updateMutation.isPending}>
-            <Save className="size-4" /> {updateMutation.isPending ? t("common.saving") : t("settings.saveAll")}
-          </Button>
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                      <Bell className="size-4 text-primary" /> {t("settings.telegram")}
+                    </CardTitle>
+                    <CardDescription>
+                      {t("settings.telegramDescription")} {t("settings.expiryHint")}
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="grid gap-4">
+                    <div className="grid gap-2">
+                      <Label htmlFor="telegram.botToken">{t("settings.botToken")}</Label>
+                      <Input
+                        id="telegram.botToken"
+                        type="password"
+                        placeholder="123456789:ABCDefgh..."
+                        {...form.register("telegram.botToken")}
+                      />
+                    </div>
+                    <div className="grid gap-2">
+                      <Label htmlFor="telegram.chatId">{t("settings.chatId")}</Label>
+                      <Input id="telegram.chatId" placeholder="-10012345678" {...form.register("telegram.chatId")} />
+                    </div>
+                  </CardContent>
+                  <CardFooter className="flex flex-col sm:flex-row justify-between gap-2">
+                    <Button
+                      className="w-full sm:w-auto"
+                      variant="outline"
+                      type="button"
+                      onClick={() => testTgMutation.mutate(form.getValues("telegram"))}
+                      disabled={testTgMutation.isPending}
+                    >
+                      {testTgMutation.isPending ? t("common.testing") : t("settings.testNotification")}
+                    </Button>
+                  </CardFooter>
+                </Card>
+              </div>
+            </fieldset>
+            {dirty && (
+              <div className="save-strip">
+                <span role="status">{t("ui.unsaved")}</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={updateMutation.isPending}
+                  onClick={() => settings && form.reset(withDefaults(settings))}
+                >
+                  {t("settings.discard")}
+                </Button>
+                <Button type="submit" disabled={updateMutation.isPending}>
+                  <Save /> {updateMutation.isPending ? t("common.saving") : t("settings.saveAll")}
+                </Button>
+              </div>
+            )}
+          </form>
         </div>
-      </form>
-
+      </div>
+      <Dialog
+        open={blocker.state === "blocked"}
+        onOpenChange={(open) => {
+          if (!open) blocker.reset?.();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("ui.unsaved")}</DialogTitle>
+            <DialogDescription>{t("ui.leaveSettings")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => blocker.reset?.()}>
+              {t("common.cancel")}
+            </Button>
+            <Button variant="destructive" onClick={() => blocker.proceed?.()}>
+              {t("settings.discard")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={!!pendingRestore} onOpenChange={(open) => !open && closeRestoreDialog()}>
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>

@@ -158,3 +158,24 @@ test('mock event subscriptions are removed and cannot attach after unmount', asy
   stream.close();
   assert.equal(subscribers.length, 0);
 });
+
+test('expiry windows match the chart across midnight and exclude inactive or expired certificates', () => {
+  const dates = require('date-fns');
+  const { buildForecast } = loadModule('lib/forecast.ts', {}, { 'date-fns': dates });
+  const now = new Date(2026, 11, 12, 23, 55);
+  const valid = [0, 1, 7, 7, 8, 30, 31, 90, 91].map((day, i) => ({
+    id: String(i), domain: 'domain' + i, enabled: true,
+    expiresAt: dates.addMinutes(dates.addDays(now, day), 1).toISOString(),
+  }));
+  const { ranges, totals, daily } = buildForecast([...valid,
+    { ...valid[0], id: 'disabled', enabled: false },
+    { ...valid[0], id: 'old', expiresAt: dates.subMinutes(now, 1).toISOString() },
+    { ...valid[0], id: 'missing', expiresAt: null },
+    { ...valid[0], id: 'invalid', expiresAt: 'invalid' },
+  ], now.getTime());
+  assert.deepEqual(Array.from(ranges, r => r.count), [4, 2, 2]);
+  assert.equal(daily[7].length, 2);
+  assert.equal(totals[90], 8);
+  for (const r of ranges) assert.equal(valid.filter(c => r.includes(c.id)).length, r.count);
+  assert.equal(buildForecast([], now.getTime()).totals[90], 0);
+});

@@ -55,6 +55,10 @@ export interface NodeAssignment {
   domainName?: string;
   desiredSha256: string | null;
   deployedSha256: string | null;
+  backupSha256?: string[];
+  rollbackSha256?: string | null;
+  tlsVerified?: boolean | null;
+  tlsCheckedAt?: string | null;
   status: 'synced' | 'pending' | 'error';
   lastDeployAt: string | null;
   expiresAt: string | null;
@@ -88,7 +92,7 @@ export interface Job {
 
 export interface SystemEvent {
   id: string;
-  type: 'node_heartbeat' | 'node_notify_failed' | 'node_token_rotated' | 'job_started' | 'job_finished' | 'deploy_success' | 'deploy_failed' | 'cert_expiring';
+  type: 'node_heartbeat' | 'node_notify_failed' | 'node_token_rotated' | 'job_started' | 'job_finished' | 'deploy_success' | 'deploy_failed' | 'backup_failed' | 'cert_expiring';
   level: 'info' | 'warning' | 'error' | 'success';
   message: string;
   createdAt: string;
@@ -103,7 +107,34 @@ export interface DashboardStats {
   failedJobs: number;
 }
 
+export interface Rollout {
+  domainId: string;
+  domain: string;
+  total: number;
+  completed: number;
+  wave: number | null;
+  waves: number;
+  paused: boolean;
+  held: string[];
+  waiting: string[];
+  failed: string[];
+  /** Offline nodes that rejoin the rollout once they send a heartbeat. */
+  deferred?: string[];
+  verified: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  actor: string;
+  method: string;
+  operation: string;
+  target: string | null;
+  status: number;
+  createdAt: string;
+}
+
 export interface OverviewResponse {
+  rollouts?: Rollout[];
   automation?: { checkIntervalSeconds: number; renewDays: number; lastCheckAt: string | null; pendingDeployments: number };
   stats: DashboardStats;
   certificates: Domain[];
@@ -128,6 +159,7 @@ export interface Settings {
     accountEmail: string;
   };
   node: {
+    batchSize?: number;
     publicBaseUrl: string;
   };
 }

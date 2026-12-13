@@ -203,7 +203,7 @@ export function DnsChannels() {
     >
       <Card className="gap-0 py-0">
         <CardContent className="p-0">
-          <Table className="min-w-[640px]">
+          <Table className="responsive-list list-dns min-w-[640px]">
             <TableHeader>
               <TableRow>
                 <TableHead>{t("table.name")}</TableHead>

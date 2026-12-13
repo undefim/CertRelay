@@ -22,6 +22,7 @@ export function NodeDetail() {
   const { id } = useParams();
   const queryClient = useQueryClient();
   const { t, formatRelative, statusLabel } = useI18n();
+  const [rollback, setRollback] = useState<{domainId: string; sha256: string} | null>(null);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeployCodeOpen, setIsDeployCodeOpen] = useState(false);
   const [migrationToken, setMigrationToken] = useState<string | null>(null);
@@ -87,6 +88,18 @@ export function NodeDetail() {
       );
     },
     onError: (err: unknown) => toast.error((err as Error).message || t("nodeDetail.deployFailed"))
+  });
+
+  const rollbackAssignment = node?.assignments.find(a => a.domainId === rollback?.domainId);
+  const rollbackMutation = useMutation({
+    mutationFn: (selection: NonNullable<typeof rollback>) => api.post(`/admin/nodes/${id}/rollback`, selection),
+    onSuccess: () => {
+      setRollback(null);
+      queryClient.invalidateQueries({ queryKey: ['nodes', id] });
+      queryClient.invalidateQueries({ queryKey: ['jobs'] });
+      toast.success(t("nodeDetail.rollbackQueued"));
+    },
+    onError: (err: Error) => toast.error(err.message),
   });
 
   const deleteCertMutation = useMutation({
@@ -164,8 +177,8 @@ export function NodeDetail() {
       </div>
     );
   }
-  if (!node) {
-    const notFound = !id || (error instanceof ApiClientError && error.status === 404);
+  const notFound = !id || (error instanceof ApiClientError && error.status === 404);
+  if (!node || notFound) {
     return (
       <div className="mx-auto w-full max-w-[1360px] px-4 py-5 sm:px-8 sm:py-7">
         <Card>
@@ -271,6 +284,7 @@ export function NodeDetail() {
 
       {isError && <RefreshWarning isFetching={isFetching} onRetry={() => void refetch()} />}
 
+      <NodeDiagnostics node={node} />
       <div className="grid gap-5 md:grid-cols-3">
         <Card className="md:col-span-2">
           <CardHeader>
@@ -374,7 +388,7 @@ export function NodeDetail() {
         </CardHeader>
         <CardContent className="border-t p-0">
           <div className="w-full overflow-x-auto">
-            <Table className="min-w-[820px]">
+            <Table className="responsive-list list-assignment min-w-[820px]">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[52px]">
@@ -386,6 +400,7 @@ export function NodeDetail() {
                     aria-label={t("nodeDetail.selectAllAssignments")}
                     onChange={(event) => toggleSelectAll(event.target.checked)}
                   />
+                  <span className="mobile-select">{t("ui.select")}</span>
                 </TableHead>
                 <TableHead>{t("table.domain")}</TableHead>
                 <TableHead>{t("nodeDetail.desiredSha")}</TableHead>
@@ -418,12 +433,20 @@ export function NodeDetail() {
                       />
                     </TableCell>
                     <TableCell className="font-medium">{a.domainName || a.domainId}</TableCell>
-                    <TableCell>{renderSha(a.desiredSha256)}</TableCell>
-                    <TableCell>{renderSha(a.deployedSha256)}</TableCell>
+                    <TableCell data-field={t("nodeDetail.desiredSha")}>{renderSha(a.desiredSha256)}</TableCell>
+                    <TableCell data-field={t("nodeDetail.deployedSha")}>
+                      {renderSha(a.deployedSha256)}
+                      <div className={a.tlsVerified == null ? "text-xs text-muted-foreground" : a.tlsVerified ? "text-xs text-success" : "text-xs text-destructive"}>
+                        {a.tlsVerified == null ? t("nodeDetail.tlsUnknown") : a.tlsVerified ? t("nodeDetail.tlsOk") : t("nodeDetail.tlsFailed")}
+                        {a.tlsCheckedAt && ` · ${formatRelative(a.tlsCheckedAt)}`}
+                      </div>
+                    </TableCell>
                     <TableCell>
                       <StatusBadge status={a.status}>{statusLabel(a.status)}</StatusBadge>
+                      {a.rollbackSha256 && <p className="mt-1 text-xs text-warning">{t("nodeDetail.paused")}</p>}
+                      {a.lastError && <p className="mt-1 max-w-56 text-xs whitespace-normal break-words text-destructive">{a.lastError}</p>}
                     </TableCell>
-                    <TableCell className="text-muted-foreground text-sm">
+                    <TableCell data-field={t("nodeDetail.lastDeploy")} className="text-muted-foreground text-sm">
                       {a.lastDeployAt ? formatRelative(a.lastDeployAt) : t("common.never")}
                     </TableCell>
                     <TableCell className="text-right">
@@ -434,8 +457,14 @@ export function NodeDetail() {
                           onClick={() => deployAssignmentMutation.mutate([a.domainId])}
                           disabled={deployAssignmentMutation.isPending}
                         >
-                          <Download className="size-4" /> {t("nodeDetail.deploy")}
+                          <Download className="size-4" /> {t(a.rollbackSha256 ? "nodeDetail.resume" : "nodeDetail.deploy")}
                         </Button>
+                        {!!a.backupSha256?.length && (
+                          <Button variant="ghost" size="sm" disabled={rollbackMutation.isPending}
+                            onClick={() => setRollback({ domainId: a.domainId, sha256: a.backupSha256![0] })}>
+                            {t("nodeDetail.rollback")}
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -557,6 +586,30 @@ export function NodeDetail() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={!!rollback} onOpenChange={(open) => !open && setRollback(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("nodeDetail.rollback")} · {rollbackAssignment?.domainName}</DialogTitle>
+            <DialogDescription>{t("nodeDetail.rollbackHint")}</DialogDescription>
+          </DialogHeader>
+          <fieldset className="grid min-w-0 gap-2">
+            <legend className="mb-2 text-sm font-medium">{t("nodeDetail.backups")}</legend>
+            {rollbackAssignment?.backupSha256?.map(sha256 => (
+              <label key={sha256} className="flex cursor-pointer items-center gap-3 rounded-md border p-3">
+                <input type="radio" name="backup" checked={rollback?.sha256 === sha256}
+                  onChange={() => setRollback({ domainId: rollbackAssignment.domainId, sha256 })} />
+                <code className="break-all text-xs">{sha256}</code>
+              </label>
+            ))}
+          </fieldset>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRollback(null)}>{t("common.cancel")}</Button>
+            <Button disabled={rollbackMutation.isPending || !rollback || !rollbackAssignment?.backupSha256?.includes(rollback.sha256)}
+              onClick={() => rollback && rollbackMutation.mutate(rollback)}>{t("nodeDetail.rollback")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={!!pendingDeleteSelection} onOpenChange={(open) => !open && setPendingDeleteSelection(null)}>
         <DialogContent className="w-[calc(100vw-2rem)] max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
@@ -592,5 +645,27 @@ export function NodeDetail() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function NodeDiagnostics({ node }: { node: NodeDetailResponse }) {
+  const { t } = useI18n();
+  const issues = [
+    !node.isOnline && t("ops.heartbeat"),
+    node.hasUpgradeKey === false && t("ops.signing"),
+    ...node.assignments.flatMap(a => {
+      const hint = a.tlsVerified === false ? "ops.tls" : a.status === "error" ? "ops.local"
+        : a.rollbackSha256 ? "ops.resume" : null;
+      return hint ? [`${a.domainName ?? a.domainId} · ${t(hint)}`] : [];
+    }),
+  ].filter(Boolean);
+  if (!issues.length) return null;
+  return (
+    <section className="rounded-xl border border-warning/40 bg-warning/5 px-5 py-4">
+      <h2 className="text-sm font-semibold">{t("ops.diagnostics")}</h2>
+      <ul className="mt-2 list-disc space-y-1 pl-4 text-sm text-muted-foreground">
+        {issues.map(issue => <li className="break-words" key={String(issue)}>{issue}</li>)}
+      </ul>
+    </section>
   );
 }

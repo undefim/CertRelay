@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState, useEffect, useRef } from "react";
+import { useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
-import type { Job } from "../types/api";
+import type { AuditEntry, Job } from "../types/api";
 import { Button } from "../components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { Card, CardContent } from "../components/ui/card";
@@ -27,8 +28,11 @@ function formatDuration(ms: number): string {
 
 export function Jobs() {
   const { t, statusLabel, jobTypeLabel } = useI18n();
+  const [auditOpen, setAuditOpen] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [params, setParams] = useSearchParams();
+  const statusFilter = params.get("status") ?? "all";
+  const setStatusFilter = (value: string) => setParams(value === "all" ? {} : { status: value }, { replace: true });
   const [typeFilter, setTypeFilter] = useState<string>("all");
 
   const { data: jobs = [], isLoading, isError, refetch, isFetching } = useQuery<Job[]>({
@@ -49,6 +53,7 @@ export function Jobs() {
       description={t("jobs.description")}
       actions={
         <>
+          <Button variant="outline" onClick={() => setAuditOpen(true)}>{t("ops.audit")}</Button>
           <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v || 'all')}>
             <SelectTrigger className="w-full sm:w-36" aria-label={t("table.status")}>
               <SelectValue>{statusFilter === "all" ? t("jobs.allStatuses") : statusLabel(statusFilter)}</SelectValue>
@@ -79,7 +84,7 @@ export function Jobs() {
     >
       <Card className="gap-0 py-0">
         <CardContent className="p-0">
-          <Table className="min-w-[720px]">
+          <Table className="responsive-list list-jobs min-w-[720px]">
             <TableHeader>
               <TableRow>
                 <TableHead>{t("table.type")}</TableHead>
@@ -127,10 +132,10 @@ export function Jobs() {
                     <TableCell>
                       <StatusBadge status={j.status} live={j.status === 'running'}>{statusLabel(j.status)}</StatusBadge>
                     </TableCell>
-                    <TableCell className="tabular text-muted-foreground">
+                    <TableCell data-field={t("table.started")} className="tabular text-muted-foreground">
                       {j.startedAt ? format(new Date(j.startedAt), 'yyyy-MM-dd HH:mm:ss') : '-'}
                     </TableCell>
-                    <TableCell className="tabular text-muted-foreground">
+                    <TableCell data-field={t("table.duration")} className="tabular text-muted-foreground">
                       {j.durationMs !== null ? formatDuration(j.durationMs) : '-'}
                     </TableCell>
                     <TableCell>
@@ -145,6 +150,7 @@ export function Jobs() {
         </CardContent>
       </Card>
 
+      {auditOpen && <AuditSheet onClose={() => setAuditOpen(false)} />}
       <JobLogSheet jobId={selectedJobId} onClose={() => setSelectedJobId(null)} />
     </Page>
   );
@@ -205,13 +211,13 @@ function JobLogSheet({ jobId, onClose }: { jobId: string | null, onClose: () => 
           <p className="border-b bg-destructive/10 px-5 py-2.5 text-sm break-words text-destructive">{job.error}</p>
         ) : null}
 
-        <div className="relative m-4 min-h-0 flex-1 overflow-hidden rounded-lg bg-[#101614] text-[#c9d6cf]">
+        <div className="relative m-4 min-h-0 flex-1 overflow-hidden rounded-lg bg-[#0d1320] text-[#c8d0de]">
           {logData?.logs ? (
             <Button
               variant="ghost"
               size="sm"
               onClick={copyLogs}
-              className="absolute top-2 right-3 z-10 bg-white/10 text-[#e6efe9] backdrop-blur hover:bg-white/20 hover:text-white dark:hover:bg-white/20"
+              className="absolute top-2 right-3 z-10 bg-white/10 text-[#e6eaf2] backdrop-blur hover:bg-white/20 hover:text-white dark:hover:bg-white/20"
             >
               <Copy /> {t("jobs.copyLogs")}
             </Button>
@@ -223,7 +229,7 @@ function JobLogSheet({ jobId, onClose }: { jobId: string | null, onClose: () => 
                 action={<Button variant="outline" onClick={() => void (jobError ? refetchJob() : refetchLogs())}>{t("common.retry")}</Button>}
               />
             ) : !job || isLoading ? (
-              <div className="text-[#7d8f86]">{t("jobs.loadingLogs")}</div>
+              <div className="text-[#7f8aa0]">{t("jobs.loadingLogs")}</div>
             ) : (
               <pre className="leading-relaxed break-words whitespace-pre-wrap">
                 {logData?.logs || (job?.status === 'running' ? t("jobs.waitingOutput") : t("jobs.noLogs"))}
@@ -231,6 +237,49 @@ function JobLogSheet({ jobId, onClose }: { jobId: string | null, onClose: () => 
             )}
             <div ref={logEndRef} />
           </div>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function AuditSheet({ onClose }: { onClose: () => void }) {
+  const { t } = useI18n();
+  const [pages, setPages] = useState<number[]>([]);
+  const before = pages.at(-1);
+  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+    queryKey: ["audit", before],
+    queryFn: () => api.get<AuditEntry[]>(`/admin/audit${before ? "?before=" + before : ""}`),
+  });
+  return (
+    <Sheet open onOpenChange={open => !open && onClose()}>
+      <SheetContent className="flex w-full flex-col sm:max-w-2xl">
+        <SheetHeader>
+          <SheetTitle>{t("ops.audit")}</SheetTitle>
+          <SheetDescription>{t("ops.auditHint")}</SheetDescription>
+        </SheetHeader>
+        <div className="min-h-0 flex-1 divide-y overflow-y-auto px-5">
+          {isLoading ? <p role="status">{t("ops.loading")}</p> : isError ?
+            <Button onClick={() => void refetch()}>{t("common.retry")}</Button> : !data?.length ?
+            <EmptyState title={t("ops.empty")} /> : data.slice(0, 50).map(entry => (
+              <div key={entry.id} className="space-y-1 py-3 text-sm">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="break-all font-medium">{entry.actor}</span>
+                  <time className="shrink-0 text-xs text-muted-foreground">{format(new Date(entry.createdAt), "yyyy-MM-dd HH:mm:ss")}</time>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <code className="break-all text-xs">{entry.method} {entry.operation}</code>
+                  <span className={cn("text-xs font-medium", entry.status >= 400 ? "text-destructive" : "text-success")}>HTTP {entry.status}</span>
+                </div>
+                {entry.target && <p className="break-all font-mono text-xs text-muted-foreground">{entry.target}</p>}
+              </div>
+            ))}
+        </div>
+        <div className="flex justify-between border-t p-4">
+          <Button variant="outline" disabled={!pages.length || isFetching} onClick={() => setPages(p => p.slice(0, -1))}>{t("ops.newer")}</Button>
+          <Button variant="outline" disabled={isFetching} onClick={() => void refetch()}>{t("common.refresh")}</Button>
+          <Button variant="outline" disabled={!data || data.length <= 50 || isFetching}
+            onClick={() => data && setPages(p => [...p, data[49].id])}>{t("ops.older")}</Button>
         </div>
       </SheetContent>
     </Sheet>

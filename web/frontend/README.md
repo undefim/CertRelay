@@ -1,3 +1,14 @@
+---
+AIGC:
+  ContentProducer: '001191110102MAD55U9H0F10002'
+  ContentPropagator: '001191110102MAD55U9H0F10002'
+  Label: '1'
+  ProduceID: '635adff9-38d6-4315-ba1c-44b8f59753aa'
+  PropagateID: '635adff9-38d6-4315-ba1c-44b8f59753aa'
+  ReservedCode1: 'f11e7602-3c73-4395-b957-59ec4c16b658'
+  ReservedCode2: 'f11e7602-3c73-4395-b957-59ec4c16b658'
+---
+
 # SSL Sync Frontend
 
 `web/frontend` 是 SSL Sync Master 的 Web 管理控制台前端，基于 React + TypeScript + Vite。
@@ -110,3 +121,5 @@ npm run check
   - 节点分配弹窗
   - 节点注册成功弹窗
   - 设置页语言 / 备份恢复
+
+> AI生成
