@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import io
 import ipaddress
+import json
 import logging
 import tarfile
 import time
@@ -273,9 +274,9 @@ async def report(
         db.execute(
             """
             UPDATE node_assignments
-            SET deployed_sha256 = ?,
+            SET backups_json = ?, deployed_sha256 = ?, tls_verified = ?, tls_checked_at = ?,
                 status = CASE
-                    WHEN ? = 'synced' AND COALESCE(desired_sha256, '') <> COALESCE(?, '') THEN 'pending'
+                    WHEN ? = 'synced' AND COALESCE(rollback_sha256, desired_sha256, '') <> COALESCE(?, '') THEN 'pending'
                     ELSE ? END,
                 expires_at = ?,
                 last_error = ?,
@@ -290,7 +291,10 @@ async def report(
             WHERE node_id = ? AND domain_id = ?
             """,
             (
+                json.dumps(item.backupSha256),
                 item.deployedSha256,
+                item.tlsVerified,
+                now if item.tlsVerified is not None else None,
                 item.status,
                 item.deployedSha256,
                 item.status,
@@ -675,6 +679,8 @@ async def _notify_node_command_result(
 
     if command_row.get("type") == "delete_domains":
         action_label = "节点证书删除"
+    elif command_row.get("type") == "rollback":
+        action_label = "节点证书回滚"
     elif command_row.get("type") == "upgrade_agent":
         action_label = "节点 Agent 升级"
     else:

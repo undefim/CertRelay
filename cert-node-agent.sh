@@ -16,7 +16,7 @@ CONFIG_FILE="/etc/default/cert-node"
 PULL_SCRIPT="/usr/local/bin/cert-node-pull.sh"
 TMP_ROOT="/tmp/ssl-node-agent"
 NODE_API_BASE_SUFFIX="/api/node/v1"
-AGENT_VERSION="2026.12.02.3"
+AGENT_VERSION="2026.12.12.3"
 PINNED_SIGNING_KEY="/etc/ssl-sync-agent.pub"
 CONFIGURE_SERVICE=0
 UPGRADE_PUBLIC_KEY=""
@@ -272,15 +272,18 @@ with open(sys.argv[2], "w", encoding="utf-8") as fh:
             item.get("domainName") or "",
             item.get("desiredSha256") or "",
             item.get("expiresAt") or "",
+            "hold" if item.get("rollbackSha256") else "active",
         ]
         fh.write("\t".join(fields) + "\n")
 PY
     DOMAINS=()
+    declare -gA ROLLBACK_HELD=()
     declare -gA DOMAIN_IDS=()
     declare -gA DOMAIN_NAMES_BY_ID=()
     ALL_DOMAIN_IDS_CSV=""
     while IFS=$'\t' read -r domain_id domain_name _rest; do
         [[ -n "${domain_name}" ]] || continue
+        if [[ "$_rest" == *hold ]]; then ROLLBACK_HELD["$domain_name"]=1; fi
         DOMAINS+=("${domain_name}")
         DOMAIN_IDS["${domain_name}"]="${domain_id}"
         DOMAIN_NAMES_BY_ID["${domain_id}"]="${domain_name}"
@@ -304,7 +307,7 @@ for item in data.get("commands", []):
         item.get("id") or "",
         item.get("type") or "",
         ",".join(domain_ids) or "-",
-        str(payload.get("targetVersion") or "-"),
+        str(payload.get("rollbackSha256") if item.get("type") == "rollback" else payload.get("targetVersion") or "-"),
         ",".join(removed_names) or "-",
     ]))
 PY
@@ -359,14 +362,25 @@ write_runtime_config_for_domains() {
     chmod 600 "${RUNTIME_CONFIG}"
 }
 
+use_transient_service() {
+    [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]] || return 1
+    local version
+    version="$(systemctl --version 2>/dev/null)" || version=""
+    if [[ "$version" =~ ^systemd[[:space:]]+([0-9]+) ]] && (( BASH_REMATCH[1] >= 236 )); then
+        return 0
+    fi
+    log "WARN" "systemd 版本低于 236 或无法检测，将在沙箱内执行服务命令，写入可能受限"
+    return 1
+}
+
 run_logged_cmd() {
     local label="$1"
     local cmd="$2"
     local output
     local status=0
 
-    if [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]]; then
-        output="$(systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    if use_transient_service; then
+        output="$(systemd-run --quiet --wait --pipe --collect \
             --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
             --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
             /bin/bash -c "${cmd//\$/\$\$}" </dev/null 2>&1)" || status=$?
@@ -464,12 +478,12 @@ build_report_for_domain_ids() {
     local domain_ids_csv="$1"
     local mode="$2"
     local command_exit_code="$3"
-    python3 - "${ASSIGNMENTS_TSV}" "${CERT_BASE_DIR}" "${domain_ids_csv}" "${mode}" "${command_exit_code}" "${NODE_SERVICE_ERROR_FILE}" > "${REPORT_JSON}" <<'PY'
+    python3 - "${ASSIGNMENTS_TSV}" "${CERT_BASE_DIR}" "${domain_ids_csv}" "${mode}" "${command_exit_code}" "${NODE_SERVICE_ERROR_FILE}" \
+        "$PULL_SCRIPT" "${TLS_PROBE_IP:-127.0.0.1}" "${TLS_PROBE_PORT:-}" "${rollback_sha:-}" > "${REPORT_JSON}" <<'PY'
 import hashlib
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 assignments_path = Path(sys.argv[1])
@@ -480,6 +494,80 @@ command_exit_code = int(sys.argv[5])
 
 service_error_file = Path(sys.argv[6])
 service_error = service_error_file.read_text(encoding="utf-8").strip() if service_error_file.is_file() else ""
+pull_script, probe_ip, probe_port = sys.argv[7:10]
+
+
+def probe(domain, chain):
+    # Pin the exact leaf already checked on disk. This does not check public CA trust.
+    import ipaddress
+    import socket
+    import ssl
+    import time
+
+    try:
+        address = str(ipaddress.ip_address(probe_ip))
+        port = int(probe_port)
+        if not 1 <= port <= 65535:
+            raise ValueError
+        expected = ssl.PEM_cert_to_DER_cert(chain.read_text().split("-----END CERTIFICATE-----", 1)[0] + "-----END CERTIFICATE-----")
+    except (OSError, ValueError):
+        return "TLS 探测配置或证书无效"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.5)
+        try:
+            with socket.create_connection((address, port), timeout=2) as sock:
+                with context.wrap_socket(sock, server_hostname=domain) as tls:
+                    if tls.getpeercert(binary_form=True) == expected:
+                        return None
+                    error = "TLS 服务返回的证书与本地证书不一致"
+        except OSError:
+            error = "TLS 连接或握手失败"
+    return error
+
+
+def inspect_local(directory, domain):
+    chain = directory / f"{domain}.cer"
+    key = directory / f"{domain}.key"
+    try:
+        digest = (directory / "cert.sha256").read_text(encoding="ascii").strip()
+        if hashlib.sha256(chain.read_bytes()).hexdigest() != digest:
+            return None, None, "本地证书摘要不一致"
+        result = subprocess.run(
+            [pull_script, "--inspect", domain, chain, key],
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+        )
+        if result.returncode or not result.stdout.strip():
+            return None, None, result.stderr.strip()[:200] or "本地证书校验失败"
+        return digest, result.stdout.strip(), None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None, "本地证书或摘要缺失、损坏或无法读取"
+
+
+def available_backups(directory, domain, current):
+    digests = []
+    for chain in sorted(directory.glob("fullchain.pem.bak.*"), reverse=True):
+        key = directory / ("privkey.pem.bak." + chain.name.split(".bak.", 1)[1])
+        if chain.is_symlink() or key.is_symlink() or not chain.is_file() or not key.is_file():
+            continue
+        try:
+            digest = hashlib.sha256(chain.read_bytes()).hexdigest()
+            if digest == current or digest in digests:
+                continue
+            check = subprocess.run([pull_script, "--inspect", domain, chain, key], timeout=10,
+                                   stdin=subprocess.DEVNULL, capture_output=True)
+            if not check.returncode:
+                digests.append(digest)
+                if len(digests) == 3:
+                    break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return digests
+
+
 items = []
 for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
     if not raw_line.strip():
@@ -487,31 +575,14 @@ for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
     domain_id, domain_name, desired_sha, _expires_at = (raw_line.split("\t") + ["", "", "", ""])[:4]
     if selected_ids and domain_id not in selected_ids:
         continue
+    if sys.argv[10]:
+        desired_sha = sys.argv[10]
     cert_dir = cert_base_dir / domain_name
     journal = cert_dir / ".deploy-pending"
     if journal.is_dir():
         cert_dir = journal / "old"
-    sha_file = cert_dir / "cert.sha256"
-    chain_file = cert_dir / f"{domain_name}.cer"
-    key_file = cert_dir / f"{domain_name}.key"
-
-    deployed_sha = None
-    if sha_file.is_file() and chain_file.is_file() and key_file.is_file():
-        recorded_sha = sha_file.read_text(encoding="utf-8").strip()
-        if hashlib.sha256(chain_file.read_bytes()).hexdigest() == recorded_sha:
-            deployed_sha = recorded_sha
-    local_expiry = None
-    if deployed_sha:
-        completed = subprocess.run(
-            ["openssl", "x509", "-noout", "-enddate", "-in", str(chain_file)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if completed.returncode == 0 and "=" in completed.stdout:
-            raw_expiry = completed.stdout.strip().split("=", 1)[1].strip()
-            local_expiry = datetime.strptime(raw_expiry, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-
+    deployed_sha, local_expiry, validation_error = inspect_local(cert_dir, domain_name)
+    tls_verified = None
     if mode == "delete":
         if deployed_sha:
             status = "synced"
@@ -527,7 +598,12 @@ for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
             last_error = "Desired certificate SHA is not deployed on this node yet."
         else:
             status = "error"
-            last_error = "No committed certificate was found locally."
+            last_error = validation_error
+        if status == "synced" and probe_port:
+            last_error = probe(domain_name, cert_dir / f"{domain_name}.cer")
+            tls_verified = last_error is None
+            if last_error:
+                status = "error"
 
     if service_error and (mode == "delete" or status == "error"):
         status = "error"
@@ -538,6 +614,8 @@ for raw_line in assignments_path.read_text(encoding="utf-8").splitlines():
             "domainId": domain_id,
             "domainName": domain_name,
             "deployedSha256": deployed_sha,
+            "tlsVerified": tls_verified,
+            "backupSha256": available_backups(cert_dir, domain_name, deployed_sha) if mode != "delete" else [],
             "status": status,
             "expiresAt": local_expiry,
             "lastError": last_error,
@@ -638,7 +716,10 @@ process_sync_command() {
     log "INFO" "执行下发命令 ${command_id}: ${domains[*]}"
     rm -f -- "${NODE_SERVICE_ERROR_FILE}"
     write_runtime_config_for_domains "${domains[@]}" || return 1
-    "${PULL_SCRIPT}" --config "${RUNTIME_CONFIG}" || command_exit_code=$?
+    local repair_only=0
+    [[ -n "$command_id" ]] || repair_only=1
+    CERT_ASSIGNMENT_SNAPSHOT="$ASSIGNMENTS_TSV" CERT_REPAIR_ONLY="$repair_only" CERT_ROLLBACK_SHA="${rollback_sha:-}" \
+        "${PULL_SCRIPT}" --config "${RUNTIME_CONFIG}" || command_exit_code=$?
     build_report_for_domain_ids "${domain_ids_csv}" "sync" "${command_exit_code}" || return 1
     submit_report || return 1
     local ack_payload ack_status ack_error ack_summary
@@ -646,7 +727,9 @@ process_sync_command() {
     ack_status="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("status","completed"))' <<< "${ack_payload}")"
     ack_error="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("error") or "")' <<< "${ack_payload}")"
     ack_summary="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("summary") or "")' <<< "${ack_payload}")"
-    ack_command_single "${command_id}" "${ack_status}" "${ack_error}" "${ack_summary}" || return 1
+    if [[ -n "$command_id" ]]; then
+        ack_command_single "${command_id}" "${ack_status}" "${ack_error}" "${ack_summary}" || return 1
+    fi
     [[ "${ack_status}" == "completed" ]]
 }
 
@@ -823,6 +906,19 @@ main() {
             log "INFO" "当前节点没有分配任何域名"
         else
             log "INFO" "当前没有待执行命令"
+            if [[ "${CERT_AUTO_REPAIR:-0}" == 1 ]]; then
+                local name ids="" active=()
+                for name in "${DOMAINS[@]}"; do
+                    [[ -z "${ROLLBACK_HELD[$name]:-}" ]] || continue
+                    # A deleted assignment has no commit marker. Never reinstall it on an idle tick.
+                    [[ -f "$CERT_BASE_DIR/$name/cert.sha256" || -d "$CERT_BASE_DIR/$name/.deploy-pending" ]] || continue
+                    active+=("$name")
+                    ids+="${ids:+,}${DOMAIN_IDS[$name]}"
+                done
+                if (( ${#active[@]} )); then
+                    process_sync_command "" "$ids" "${active[@]}"
+                fi
+            fi
         fi
         return 0
     fi
@@ -858,6 +954,14 @@ main() {
         fi
 
         case "${command_type}" in
+            rollback)
+                if [[ ! "$target_version" =~ ^[a-f0-9]{64}$ || ${#selected_domains[@]} != 1 ]]; then
+                    ack_command_single "$command_id" failed "Invalid backup selection"
+                    overall_exit_code=1
+                    continue
+                fi
+                rollback_sha="$target_version" process_sync_command "$command_id" "$selected_domain_ids_csv" "${selected_domains[@]}" || overall_exit_code=1
+                ;;
             sync_all|sync_domains)
                 process_sync_command "${command_id}" "${selected_domain_ids_csv}" "${selected_domains[@]}" || overall_exit_code=1
                 ;;

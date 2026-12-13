@@ -132,6 +132,7 @@ async def require_admin(
     if raw_token:
         payload = verify_signed_token(config, raw_token, kind="admin")
         if payload is not None and admin_session_current(request.app.state.db, payload):
+            request.state.audit_actor = payload["sub"]
             return payload
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={"error": "Unauthorized"})
 

@@ -27,6 +27,7 @@ DEFAULT_SETTINGS = {
     },
     "node": {
         "publicBaseUrl": "",
+        "batchSize": 3,
     },
 }
 
@@ -177,6 +178,12 @@ def _merge_defaults(defaults: dict[str, Any], current: dict[str, Any]) -> dict[s
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
+    _ensure_column(conn, "node_assignments", "rollback_sha256", "TEXT")
+    _ensure_column(conn, "node_assignments", "paused_release", "TEXT")
+    _ensure_column(conn, "node_assignments", "deploy_command_id", "TEXT")
+    _ensure_column(conn, "node_assignments", "backups_json", "TEXT")
+    _ensure_column(conn, "node_assignments", "tls_verified", "INTEGER")
+    _ensure_column(conn, "node_assignments", "tls_checked_at", "TEXT")
     _ensure_column(conn, "nodes", "agent_version", "TEXT")
     _ensure_column(conn, "nodes", "agent_has_upgrade_key", "INTEGER")
 
@@ -257,6 +264,26 @@ CREATE TABLE IF NOT EXISTS node_assignments (
     UNIQUE (node_id, domain_id),
     FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE,
     FOREIGN KEY (domain_id) REFERENCES domains(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor TEXT NOT NULL,
+    method TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT,
+    status INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_time ON admin_audit(created_at);
+
+CREATE TABLE IF NOT EXISTS expiry_alerts (
+    domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL,
+    threshold INTEGER NOT NULL,
+    retry_at TEXT,
+    notified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(domain_id, digest, threshold)
 );
 
 CREATE TABLE IF NOT EXISTS node_commands (

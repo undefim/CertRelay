@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .schemas import validate_credentials, validate_domain, validate_provider
 from .config import AppConfig
-from .db import Database, loads_object, merged_settings
+from .db import Database, dumps, loads_object, merged_settings
 from .timeutil import iso_now
 
 
@@ -247,36 +247,73 @@ def update_domain_state(
     last_issued_at = now if mark_issued else None
     last_sync_at = now if mark_synced else None
 
-    row = db.query_one("SELECT * FROM domains WHERE id = ?", (domain_id,))
-    if row is None:
-        raise ValueError("Domain not found")
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM domains WHERE id=?", (domain_id,)).fetchone():
+            raise ValueError("Domain not found")
 
-    db.execute(
-        """
-        UPDATE domains
-        SET cert_sha256 = ?,
-            expires_at = ?,
-            last_issued_at = COALESCE(?, last_issued_at),
-            last_sync_at = COALESCE(?, last_sync_at),
-            status = 'active',
-            last_error = NULL,
-            updated_at = ?
-        WHERE id = ?
-        """,
-        (bundle.sha256, bundle.expires_at, last_issued_at, last_sync_at, now, domain_id),
-    )
-    db.execute(
-        """
-        UPDATE node_assignments
-        SET desired_sha256 = ?,
-            expires_at = ?,
-            status = CASE WHEN deployed_sha256 = ? THEN 'synced' ELSE 'pending' END,
-            last_error = NULL,
-            updated_at = ?
-        WHERE domain_id = ?
-        """,
-        (bundle.sha256, bundle.expires_at, bundle.sha256, now, domain_id),
-    )
+        # An offline node must never fetch a new release using the previous wave's command.
+        # Drop only this domain from those commands; the other domains in the batch still deploy.
+        stale = conn.execute(
+            """SELECT id, payload_json FROM node_commands
+               WHERE status='pending' AND type='sync_domains'
+                 AND json_extract(payload_json, '$.source') IN ('scheduler', 'xboard')
+                 AND id IN (SELECT deploy_command_id FROM node_assignments
+                            WHERE domain_id=? AND desired_sha256 <> ?)""",
+            (domain_id, bundle.sha256),
+        ).fetchall()
+        for command in stale:
+            payload = loads_object(command["payload_json"])
+            pairs = [
+                (kept_id, kept_name)
+                for kept_id, kept_name in zip(payload.get("domainIds", []), payload.get("domainNames", []))
+                if kept_id != domain_id
+            ]
+            conn.execute(
+                "UPDATE node_assignments SET deploy_command_id=NULL WHERE deploy_command_id=? AND domain_id=?",
+                (command["id"], domain_id),
+            )
+            if pairs:
+                payload["domainIds"] = [kept_id for kept_id, _ in pairs]
+                payload["domainNames"] = [kept_name for _, kept_name in pairs]
+                conn.execute(
+                    "UPDATE node_commands SET payload_json=?, updated_at=? WHERE id=? AND status='pending'",
+                    (dumps(payload), now, command["id"]),
+                )
+            else:
+                conn.execute(
+                    """UPDATE node_commands SET status='failed', completed_at=?, updated_at=?,
+                           last_error='Certificate changed before deployment. Waiting for the new rollout.'
+                       WHERE id=? AND status='pending'""",
+                    (now, now, command["id"]),
+                )
+        conn.execute(
+            """
+            UPDATE domains
+            SET cert_sha256 = ?,
+                expires_at = ?,
+                last_issued_at = COALESCE(?, last_issued_at),
+                last_sync_at = COALESCE(?, last_sync_at),
+                status = 'active',
+                last_error = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (bundle.sha256, bundle.expires_at, last_issued_at, last_sync_at, now, domain_id),
+        )
+        conn.execute(
+            """
+            UPDATE node_assignments
+            SET desired_sha256 = ?,
+                expires_at = CASE WHEN deployed_sha256 IS NULL THEN ? ELSE expires_at END,
+                status = CASE WHEN rollback_sha256 IS NOT NULL OR desired_sha256 = ? THEN status
+                              WHEN deployed_sha256 = ? THEN 'synced' ELSE 'pending' END,
+                last_error = CASE WHEN rollback_sha256 IS NOT NULL OR desired_sha256 = ? THEN last_error END,
+                updated_at = ?
+            WHERE domain_id = ?
+            """,
+            (bundle.sha256, bundle.expires_at, bundle.sha256, bundle.sha256, bundle.sha256, now, domain_id),
+        )
 
 
 def mark_domain_error(db: Database, domain_id: str, error_message: str) -> None:

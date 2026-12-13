@@ -15,10 +15,11 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import load_config
 from .scheduler import run_scheduler
+from .timeutil import iso_now
 from .db import Database
 from .events import EventHub
 from .logging_config import configure_logging
-from .routers import admin, auth, node
+from .routers import admin, auth, node, xboard
 
 configure_logging()
 logger = logging.getLogger("ssl_sync.app")
@@ -78,6 +79,36 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def record_admin_operation(request: Request, call_next):
+        # Never persist bodies, query strings, authentication headers or exception messages.
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path != "/api/admin/backup":
+            return await call_next(request)
+        code = 500
+        try:
+            response = await call_next(request)
+            code = response.status_code
+            return response
+        finally:
+            actor = getattr(request.state, "audit_actor", None)
+            route = request.scope.get("route")
+            if actor and route:
+                params = request.path_params
+                target = next((params[k] for k in ("domain_id", "channel_id", "node_id") if k in params), None)
+                operation = route.path.removeprefix("/api/")
+                if params.get("action") in {"issue", "renew", "sync"}:
+                    operation = operation.replace("{action}", params["action"])
+                try:
+                    # Keep the event loop (and every SSE stream) responsive while SQLite waits on a writer.
+                    await asyncio.to_thread(
+                        db.execute,
+                        """INSERT INTO admin_audit(actor,method,operation,target,status,created_at)
+                           VALUES(?,?,?,?,?,?)""",
+                        (actor, request.method, operation, target, code, iso_now()),
+                    )
+                except Exception:
+                    logger.exception("Unable to persist admin audit entry")
+
     @app.exception_handler(HTTPException)
     async def http_exception_handler(_request: Request, exc: HTTPException):
         if isinstance(exc.detail, dict):
@@ -88,6 +119,7 @@ def create_app() -> FastAPI:
     app.include_router(admin.router)
     app.include_router(node.router)
     app.include_router(node.bootstrap_router)
+    app.include_router(xboard.router)
 
     _mount_frontend(app, config.frontend_dist)
     return app

@@ -18,3 +18,7 @@ logs
 config
 
 acme
+
+*.age
+*.agekey
+/recovered*/

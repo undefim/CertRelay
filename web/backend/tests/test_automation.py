@@ -29,6 +29,166 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.db.execute("INSERT INTO node_assignments (id, node_id, domain_id, created_at, updated_at) VALUES ('a', 'n', 'd', ?, ?)", (now, now))
         self.bundle = DomainBundle(Path('/unused'), Path('/unused'), 'new-sha', to_iso(utc_now() + timedelta(days=90)), Path(self.tmp.name) / 'bundle')
 
+    async def test_alert_thresholds_retry_and_rotation(self):
+        from app.scheduler import check_expiry
+        config = {**DEFAULT_SETTINGS, 'telegram': {'botToken': 'test', 'chatId': 'test'}}
+        self.db.execute("UPDATE app_settings SET value=? WHERE key='settings'", (dumps(config),))
+        def set_expiry(days, digest='current'):
+            self.db.execute("UPDATE domains SET cert_sha256=?, expires_at=?", (digest, to_iso(utc_now() + timedelta(days=days))))
+        with patch('app.scheduler.send_telegram_message') as send:
+            for days in (31, 30, 14, 7, 3, 1, 0):
+                set_expiry(days)
+                await check_expiry(self.app)
+                await check_expiry(self.app)
+            self.assertEqual(send.call_count, 6)
+            set_expiry(2, 'next')
+            send.side_effect = RuntimeError('unavailable')
+            await check_expiry(self.app)
+            await check_expiry(self.app)
+            self.assertEqual(send.call_count, 7)
+            self.db.execute("UPDATE expiry_alerts SET retry_at=NULL")
+            send.side_effect = None
+            await check_expiry(self.app)
+            self.assertEqual(send.call_count, 8)
+            self.assertEqual(len(self.db.query_all("SELECT * FROM events WHERE type='cert_expiring'")), 7)
+
+    async def test_rollout_view_distinguishes_tls_errors_and_holds(self):
+        from app.scheduler import rollout_plan
+        self.db.execute("UPDATE node_assignments SET desired_sha256='new', deployed_sha256='new', status='synced', tls_verified=0")
+        plan, = rollout_plan(self.db, 3)
+        self.assertEqual((plan['wave'], plan['completed'], plan['failed']), (1, 0, ['n']))
+        self.db.execute("UPDATE node_assignments SET tls_verified=1")
+        plan, = rollout_plan(self.db, 3)
+        self.assertEqual((plan['wave'], plan['completed'], plan['verified']), (None, 1, 1))
+        self.db.execute("UPDATE node_assignments SET rollback_sha256='old', paused_release='new'")
+        plan, = rollout_plan(self.db, 3)
+        self.assertTrue(plan['paused'])
+        self.assertEqual((plan['held'], plan['total'], plan['waiting']), (['n'], 0, []))
+
+    async def test_rollout_waits_for_whole_wave_and_ack(self):
+        now = iso_now()
+        for i in range(1, 6):
+            nid = f'n{i}'
+            self.db.execute("INSERT INTO nodes(id,name,token_hash,created_at,updated_at) VALUES(?,?,?,?,?)",
+                            (nid, nid, nid, now, now))
+            self.db.execute("INSERT INTO node_assignments(id,node_id,domain_id,created_at,updated_at) VALUES(?,?,'d',?,?)",
+                            (f'a{i}', nid, now, now))
+        self.db.execute("UPDATE node_assignments SET desired_sha256='new'")
+        def pending():
+            queue_deployments(self.app)
+            return {r['node_id'] for r in self.db.query_all("SELECT node_id FROM node_commands WHERE status='pending'")}
+        def success(nid):
+            self.db.execute("UPDATE node_assignments SET status='synced',deployed_sha256='new' WHERE node_id=?", (nid,))
+            self.db.execute("UPDATE node_commands SET status='completed' WHERE node_id=?", (nid,))
+        self.assertEqual(pending(), {'n'})
+        self.db.execute("UPDATE node_assignments SET status='synced',deployed_sha256='new' WHERE node_id='n'")
+        self.assertEqual(pending(), {'n'})
+        # A report can arrive even when the final acknowledgement is lost.
+        self.db.execute("UPDATE node_commands SET status='failed' WHERE node_id='n'")
+        self.assertEqual(pending(), set())
+        self.db.execute("UPDATE node_commands SET updated_at=?", (to_iso(utc_now()-timedelta(minutes=6)),))
+        self.assertEqual(pending(), {'n'})
+        success('n')
+        self.assertEqual(pending(), {'n1','n2','n3'})
+        success('n1')
+        success('n2')
+        self.db.execute("UPDATE node_assignments SET status='error' WHERE node_id='n3'")
+        self.assertEqual(pending(), {'n3'})
+        success('n3')
+        self.assertEqual(pending(), {'n4','n5'})
+
+    async def test_renewal_supersedes_queued_automatic_commands(self):
+        from app.live_ops import update_domain_state
+        self.db.execute("UPDATE node_assignments SET desired_sha256='previous'")
+        queue_deployments(self.app)
+        update_domain_state(self.db, 'd', self.bundle, mark_issued=True)
+        recover_stale_jobs(self.db, self.hub)
+        self.assertEqual(self.db.query_one("SELECT status FROM node_commands")['status'], 'failed')
+        self.assertEqual(self.db.query_one("SELECT status FROM jobs")['status'], 'failed')
+        self.assertEqual(self.db.query_one("SELECT desired_sha256 FROM node_assignments")['desired_sha256'], 'new-sha')
+
+    async def test_renewal_keeps_other_domains_in_a_shared_command(self):
+        from app.live_ops import update_domain_state
+        now = iso_now()
+        self.db.execute("INSERT INTO domains (id, domain, dns_channel_id, created_at, updated_at) VALUES ('d2', 'other.example.com', 'c', ?, ?)", (now, now))
+        self.db.execute("INSERT INTO node_assignments (id, node_id, domain_id, created_at, updated_at) VALUES ('a2', 'n', 'd2', ?, ?)", (now, now))
+        self.db.execute("UPDATE node_assignments SET desired_sha256='previous'")
+        queue_deployments(self.app)
+        update_domain_state(self.db, 'd', self.bundle, mark_issued=True)
+        command = self.db.query_one("SELECT status, payload_json FROM node_commands")
+        self.assertEqual(command['status'], 'pending')
+        self.assertIn('"domainIds":["d2"]', command['payload_json'].replace(' ', ''))
+        self.assertIsNone(self.db.query_one("SELECT deploy_command_id FROM node_assignments WHERE domain_id='d'")['deploy_command_id'])
+
+    async def test_offline_canary_does_not_block_the_rollout(self):
+        from app.scheduler import rollout_plan
+        now = iso_now()
+        recent = iso_now()
+        stale = to_iso(utc_now() - timedelta(days=1))
+        self.app.state.config = SimpleNamespace(node_heartbeat_interval_seconds=150, node_offline_missed_heartbeats=5)
+        self.db.execute("UPDATE nodes SET last_heartbeat_at=? WHERE id='n'", (stale,))
+        for i in range(1, 4):
+            nid = f'n{i}'
+            self.db.execute("INSERT INTO nodes(id,name,token_hash,last_heartbeat_at,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                            (nid, nid, nid, recent, now, now))
+            self.db.execute("INSERT INTO node_assignments(id,node_id,domain_id,created_at,updated_at) VALUES(?,?,'d',?,?)",
+                            (f'a{i}', nid, now, now))
+        self.db.execute("UPDATE node_assignments SET desired_sha256='new'")
+        queue_deployments(self.app)
+        pending = {r['node_id'] for r in self.db.query_all("SELECT node_id FROM node_commands WHERE status='pending'")}
+        self.assertEqual(pending, {'n1'})
+        plan, = rollout_plan(self.db, 3, {'n1', 'n2', 'n3'})
+        self.assertEqual(plan['deferred'], ['n'])
+        self.assertIn('n', plan['waiting'])
+
+    async def test_rollback_blocks_only_the_rejected_release_and_keeps_expiry(self):
+        from app.live_ops import update_domain_state
+        from app.scheduler import check_expiry
+        from app.routers.admin import _queue_node_command
+        now = iso_now()
+        digest = 'b' * 64
+        expiry = to_iso(utc_now() + timedelta(hours=18))
+        self.db.execute("INSERT INTO nodes(id,name,token_hash,created_at,updated_at) VALUES('peer','Peer','h',?,?)", (now, now))
+        self.db.execute("INSERT INTO node_assignments(id,node_id,domain_id,created_at,updated_at) VALUES('p','peer','d',?,?)", (now, now))
+        self.db.execute("UPDATE node_assignments SET desired_sha256='rejected', backups_json=?", (dumps([digest]),))
+        _queue_node_command(self.db, self.hub, 'n', 'rollback', ['d'], rollback=digest)
+        self.db.execute("UPDATE node_commands SET status='completed'")
+        self.db.execute("UPDATE node_assignments SET deployed_sha256=?, expires_at=?, status='synced' WHERE node_id='n'",
+                        (digest, expiry))
+        queue_deployments(self.app)
+        self.assertFalse(self.db.query_all("SELECT * FROM node_commands WHERE status='pending'"))
+        update_domain_state(self.db, 'd', self.bundle, mark_issued=True)
+        queue_deployments(self.app)
+        self.assertEqual(self.db.query_all("SELECT node_id FROM node_commands WHERE status='pending'"), [{'node_id':'peer'}])
+        self.assertEqual(self.db.query_one("SELECT expires_at FROM node_assignments WHERE node_id='n'")['expires_at'], expiry)
+        await check_expiry(self.app)
+        self.assertEqual(len(self.db.query_all("SELECT * FROM events WHERE type='cert_expiring'")), 1)
+
+    async def test_rollback_requires_reported_backup_and_pauses_until_resume(self):
+        from app.routers.admin import _queue_node_command, rollback_node_certificate
+        from app.routers.node import report
+        from app.schemas import NodeReport, NodeReportItem, RollbackRequest
+        from fastapi import HTTPException
+        digest = 'a' * 64
+        request = RollbackRequest(domainId='d', sha256=digest)
+        self.db.execute("UPDATE node_assignments SET desired_sha256='new'")
+        with self.assertRaises(HTTPException):
+            await rollback_node_certificate('n', request, self.db, self.hub)
+        node = {'id':'n', 'name':'Node'}
+        await report(NodeReport(items=[NodeReportItem(domainId='d', status='synced', deployedSha256='new',
+                                                       backupSha256=[digest])]), node, self.db, self.hub)
+        await rollback_node_certificate('n', request, self.db, self.hub)
+        with self.assertRaises(HTTPException):
+            _queue_node_command(self.db, self.hub, 'n', 'sync_domains', ['d'])
+        self.db.execute("UPDATE node_commands SET status='completed'")
+        await report(NodeReport(items=[NodeReportItem(domainId='d', status='synced', deployedSha256=digest)]),
+                     node, self.db, self.hub)
+        queue_deployments(self.app)
+        self.assertEqual(len(self.db.query_all("SELECT * FROM node_commands")), 1)
+        self.assertEqual(self.db.query_one("SELECT status FROM node_assignments")['status'], 'synced')
+        _queue_node_command(self.db, self.hub, 'n', 'sync_domains', ['d'])
+        self.assertIsNone(self.db.query_one("SELECT rollback_sha256 FROM node_assignments")['rollback_sha256'])
+
     async def test_prune_history_preserves_recent_and_running_work(self):
         from app.scheduler import prune_history
 
@@ -182,6 +342,18 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
             await update_node_assignments('n', AssignmentUpdate(domainIds=['missing']), SimpleNamespace(app=self.app), self.db, self.hub)
         self.assertEqual(self.db.query_one('SELECT id FROM node_assignments')['id'], 'a')
 
+    async def test_tls_report_and_legacy_report(self):
+        from app.routers.node import report
+        from app.schemas import NodeReport, NodeReportItem
+        from app.serializers import public_assignment
+        for verified in (True, False, None):
+            item = NodeReportItem(domainId='d', status='error' if verified is False else 'synced',
+                                  deployedSha256='deployed', tlsVerified=verified)
+            await report(NodeReport(items=[item]), {'id': 'n', 'name': 'Node'}, self.db, self.hub)
+            row = public_assignment(self.db.query_one('SELECT * FROM node_assignments'))
+            self.assertIs(row['tlsVerified'], verified)
+            self.assertEqual(bool(row['tlsCheckedAt']), verified is not None)
+
     async def test_old_node_report_does_not_mark_new_certificate_synced(self):
         from app.routers.node import report
         from app.schemas import NodeReport, NodeReportItem
@@ -298,7 +470,8 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.query_one('SELECT * FROM jobs WHERE id = ?', (job['id'],)), before)
 
     async def test_watchdog_runs_while_renewal_is_busy(self):
-        self.app.state.config = SimpleNamespace(db_path=self.db.path, event_retention_days=14, job_retention_days=30)
+        self.app.state.config = SimpleNamespace(db_path=self.db.path, event_retention_days=14, job_retention_days=30,
+                                                node_heartbeat_interval_seconds=150, node_offline_missed_heartbeats=5)
         job, command = self.queue_command()
         renewal_started = asyncio.Event()
         real_sleep = asyncio.sleep

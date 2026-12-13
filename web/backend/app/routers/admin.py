@@ -37,6 +37,7 @@ from ..schemas import (
     DomainCreate,
     DomainPatch,
     NodeCommandRequest,
+    RollbackRequest,
     NodeCreate,
     NodePatch,
     SettingsPayload,
@@ -44,6 +45,8 @@ from ..schemas import (
     WebDavSettings,
     validate_domain,
 )
+from ..node_presence import online_node_ids
+from ..scheduler import rollout_plan
 from ..security import admin_session_current, hash_secret, new_node_token, require_admin
 from ..serializers import public_assignment, public_dns_channel, public_domain, public_node
 from ..telegram import send_telegram_message
@@ -54,9 +57,16 @@ router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(re
 
 @router.get("/overview")
 async def overview(request: Request, db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub)) -> dict[str, Any]:
+    settings = _settings(db)
+    plans = list(rollout_plan(db, settings["node"]["batchSize"], online_node_ids(db, request.app.state.config)))
     domain_rows = db.query_all("SELECT * FROM domains ORDER BY domain")
     node_rows = db.query_all("SELECT * FROM nodes ORDER BY name")
-    jobs_failed = db.query_one("SELECT COUNT(*) AS count FROM jobs WHERE status = 'failed'")
+    # Only failures nothing has fixed since: a later success for the same target clears it.
+    jobs_failed = db.query_one("""
+        SELECT COUNT(*) AS count FROM jobs f
+        WHERE f.status = 'failed' AND NOT EXISTS (
+            SELECT 1 FROM jobs s WHERE s.type = f.type AND s.target_id = f.target_id
+              AND s.status = 'success' AND s.created_at > f.created_at)""")
     domains = [public_domain(row) for row in domain_rows]
     nodes = [public_node(db, row, request.app.state.config) for row in node_rows]
     return {
@@ -67,16 +77,26 @@ async def overview(request: Request, db: Database = Depends(get_db), event_hub: 
             "expiringSoon": sum(1 for domain in domains if (domain["daysRemaining"] is not None and domain["daysRemaining"] <= 7)),
             "failedJobs": int(jobs_failed["count"]) if jobs_failed else 0,
         },
+        "rollouts": plans,
         "certificates": domains,
         "nodes": nodes,
         "recentEvents": event_hub.recent(20),
         "automation": {
             "checkIntervalSeconds": 30,
-            "renewDays": _settings(db)["acme"]["defaultRenewDays"],
+            "renewDays": settings["acme"]["defaultRenewDays"],
             "lastCheckAt": getattr(request.app.state, "scheduler_last_check", None),
-            "pendingDeployments": db.query_one("SELECT COUNT(*) AS count FROM node_assignments WHERE status IN ('pending', 'error')")["count"],
+            "pendingDeployments": sum(plan["total"] - plan["completed"] for plan in plans),
         },
     }
+
+
+@router.get("/audit")
+async def audit_log(before: int | None = None, db: Database = Depends(get_db)) -> list[dict[str, Any]]:
+    return db.query_all(
+        """SELECT id, actor, method, operation, target, status, created_at AS createdAt
+           FROM admin_audit WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT 51""",
+        (before, before),
+    )
 
 
 @router.get("/events/stream")
@@ -606,6 +626,14 @@ async def deploy_node_domains(
     return _queue_node_command(db, event_hub, node_id, "sync_domains", payload.domainIds)
 
 
+@router.post("/nodes/{node_id}/rollback")
+async def rollback_node_certificate(
+    node_id: str, payload: RollbackRequest,
+    db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub),
+) -> dict[str, Any]:
+    return _queue_node_command(db, event_hub, node_id, "rollback", [payload.domainId], rollback=payload.sha256)
+
+
 @router.post("/nodes/{node_id}/delete-certs")
 async def delete_node_domain_certs(
     node_id: str,
@@ -661,6 +689,12 @@ async def patch_settings(payload: SettingsPayload, db: Database = Depends(get_db
         (dumps(payload.model_dump()), now),
     )
     return _settings(db)
+
+
+@router.get("/backup/status")
+async def snapshot_status(request: Request, db: Database = Depends(get_db)) -> dict[str, Any]:
+    from ..recovery import status as backup_status
+    return backup_status(request.app.state.config, db)
 
 
 @router.get("/backup")
@@ -720,6 +754,8 @@ async def download_backup(db: Database = Depends(get_db)) -> Response:
                 "domainId": row["domain_id"],
                 "desiredSha256": row.get("desired_sha256"),
                 "deployedSha256": row.get("deployed_sha256"),
+                "rollbackSha256": row.get("rollback_sha256"),
+                "pausedRelease": row.get("paused_release"),
                 "status": row.get("status") or "pending",
                 "lastDeployAt": row.get("last_deploy_at"),
                 "expiresAt": row.get("expires_at"),
@@ -826,8 +862,8 @@ async def restore_backup(
             conn.executemany(
                 """
                 INSERT INTO node_assignments
-                    (id, node_id, domain_id, desired_sha256, deployed_sha256, status, last_deploy_at, expires_at, last_error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, node_id, domain_id, desired_sha256, deployed_sha256, rollback_sha256, paused_release, status, last_deploy_at, expires_at, last_error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -836,6 +872,8 @@ async def restore_backup(
                         item.domainId,
                         item.desiredSha256,
                         item.deployedSha256,
+                        item.rollbackSha256,
+                        item.pausedRelease,
                         item.status,
                         item.lastDeployAt,
                         item.expiresAt,
@@ -995,6 +1033,7 @@ def _queue_node_command(
     node_id: str,
     command_type: str,
     requested_domain_ids: list[str],
+    *, rollback: str | None = None, automatic: bool = False,
 ) -> dict[str, Any]:
     node_row = db.query_one("SELECT * FROM nodes WHERE id = ?", (node_id,))
     if node_row is None:
@@ -1031,43 +1070,49 @@ def _queue_node_command(
         summary = "deploy certificates"
 
     target_name = node_row["name"] if command_type == "sync_all" else f"{node_row['name']} ({len(domain_names)} domain{'s' if len(domain_names) != 1 else ''})"
-    job = create_job(db, event_hub, job_type, node_id, target_name)
-    append_log(db, job["id"], f"[INFO] Requested to {summary} on node {node_row['name']}.")
-    append_log(db, job["id"], f"[INFO] Domains: {', '.join(domain_names)}")
-    append_log(db, job["id"], "[INFO] Command queued for the node agent poller.")
-
-    db.execute(
-        """
-        INSERT INTO node_commands
-            (id, node_id, job_id, type, payload_json, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
-        """,
-        (
-            f"cmd_{uuid4().hex}",
-            node_id,
-            job["id"],
-            command_type,
-            dumps(
-                {
-                    "jobId": job["id"],
-                    "requestedAt": now,
-                    "source": "web",
-                    "domainIds": domain_ids,
-                    "domainNames": domain_names,
-                }
-            ),
-            now,
-            now,
-        ),
-    )
+    if rollback:
+        summary = f"restore local backup {rollback}"
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        pending = conn.execute("SELECT type FROM node_commands WHERE node_id=? AND status='pending'", (node_id,)).fetchall()
+        if pending and (rollback or automatic or any(row["type"] == "rollback" for row in pending)):
+            raise HTTPException(409, detail={"error": "Wait for pending node commands to finish"})
+        if rollback:
+            row = conn.execute("SELECT backups_json FROM node_assignments WHERE node_id=? AND domain_id=?",
+                               (node_id, domain_ids[0])).fetchone()
+            if not row or rollback not in json.loads(row["backups_json"] or "[]"):
+                raise HTTPException(409, detail={"error": "Backup no longer available. Refresh node details."})
+        command_id = f"cmd_{uuid4().hex}"
+        for domain_id in domain_ids:
+            if automatic:
+                if conn.execute("SELECT 1 FROM node_assignments WHERE node_id=? AND domain_id=? AND rollback_sha256 IS NOT NULL",
+                                (node_id, domain_id)).fetchone():
+                    raise HTTPException(409, detail={"error": "Automatic deployment paused"})
+            else:
+                conn.execute("""UPDATE node_assignments SET rollback_sha256=?,
+                                paused_release=CASE WHEN ? IS NULL THEN NULL ELSE desired_sha256 END
+                                WHERE node_id=? AND domain_id=?""", (rollback, rollback, node_id, domain_id))
+            conn.execute("UPDATE node_assignments SET deploy_command_id=? WHERE node_id=? AND domain_id=?",
+                         (command_id if command_type in ("sync_all", "sync_domains") else None, node_id, domain_id))
+        job_id = insert_running_job(conn, job_type, node_id, target_name,
+                                    f"[INFO] Requested to {summary} on {node_row['name']}: {', '.join(domain_names)}\n")
+        payload = {"jobId": job_id, "requestedAt": now, "source": "scheduler" if automatic else "web",
+                   "domainIds": domain_ids, "domainNames": domain_names}
+        if rollback:
+            payload["rollbackSha256"] = rollback
+        conn.execute(
+            """INSERT INTO node_commands (id, node_id, job_id, type, payload_json, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (command_id, node_id, job_id, command_type, dumps(payload), now, now),
+        )
 
     event_hub.publish(
         "job_started",
         "info",
         f"Node command queued for {node_row['name']}",
-        {"nodeId": node_id, "jobId": job["id"], "commandType": command_type, "domainIds": domain_ids},
+        {"nodeId": node_id, "jobId": job_id, "commandType": command_type, "domainIds": domain_ids},
     )
-    return get_job(db, job["id"])
+    return get_job(db, job_id)
 
 
 def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str, config: AppConfig) -> dict[str, Any]:

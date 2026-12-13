@@ -8,7 +8,7 @@ cert_dir="${work}/with space/example.com"
 mkdir -p "${cert_dir}" "${work}/incoming"
 for path in "${cert_dir}" "${work}/incoming"; do
     openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -subj /CN=example.com -days 2 -keyout "${path}/example.com.key" \
+        -addext "subjectAltName=DNS:example.com,DNS:*.example.com" -subj /CN=example.com -days 2 -keyout "${path}/example.com.key" \
         -out "${path}/example.com.cer" 2>/dev/null
     sha256sum "${path}/example.com.cer" | awk '{print $1}' > "${path}/cert.sha256"
 done
@@ -67,6 +67,13 @@ done
 grep -q '只读文件系统' "${work}/service-error"
 grep -q '服务命令失败' "${work}/node.log" || exit 1
 
+# A command already fetched by the agent must not install a newer, unassigned version.
+printf 'd\texample.com\t%s\t\n' "$(cat "$work/original/cert.sha256")" > "$work/old-assignment"
+printf '\nSERVICE_TEST_CMD=true\n' >> "$config"
+if CERT_ASSIGNMENT_SNAPSHOT="$work/old-assignment" bash cert-node-pull.sh --config "$config"; then exit 1; fi
+cmp "$cert_dir/cert.sha256" "$work/original/cert.sha256"
+grep -q '版本发生变化' "$work/node.log"
+
 # A successful retry commits all three files and preserves the earlier log.
 printf '\nSERVICE_TEST_CMD=true\n' >> "${config}"
 bash cert-node-pull.sh --config "${config}"
@@ -75,6 +82,93 @@ for file in example.com.cer example.com.key cert.sha256; do
 done
 grep -q '服务命令失败' "${work}/node.log"
 grep -q '服务重载成功' "${work}/node.log"
+
+# A mismatched private key must invalidate the report even when all SHA files match.
+# shellcheck source=/dev/null
+source /dev/stdin <<< "$(sed -n '/^build_report_for_domain_ids() {$/,/^}$/p' cert-node-agent.sh)"
+export ASSIGNMENTS_TSV="$work/assignments" REPORT_JSON="$work/report.json" NODE_SERVICE_ERROR_FILE="$work/service-error"
+export CERT_BASE_DIR="$work/with space" PULL_SCRIPT="$work/pull"
+cp cert-node-pull.sh "$PULL_SCRIPT"
+chmod 700 "$PULL_SCRIPT"
+printf 'd\texample.com\t%s\t\n' "$(cat "$cert_dir/cert.sha256")" > "$ASSIGNMENTS_TSV"
+previous="$(cat "$work/original/cert.sha256")"
+build_report_for_domain_ids d sync 0
+grep -q "$previous" "$REPORT_JSON"
+# A failed service check during rollback leaves the active pair untouched.
+printf '\nSERVICE_TEST_CMD=false\n' >> "$config"
+if CERT_ROLLBACK_SHA="$previous" bash cert-node-pull.sh --config "$config"; then exit 1; fi
+cmp "$cert_dir/cert.sha256" "$work/incoming/cert.sha256"
+printf '\nSERVICE_TEST_CMD=true\n' >> "$config"
+CERT_ROLLBACK_SHA="$previous" bash cert-node-pull.sh --config "$config"
+rollback_sha="$previous" build_report_for_domain_ids d sync 0
+grep -q '"status": "synced"' "$REPORT_JSON"
+CERT_REPAIR_ONLY=1 bash cert-node-pull.sh --config "$config"
+for file in example.com.cer example.com.key cert.sha256; do
+    cmp "$cert_dir/$file" "$work/original/$file"
+done
+if CERT_ROLLBACK_SHA="$(printf '%064d' 0)" bash cert-node-pull.sh --config "$config"; then exit 1; fi
+cmp "$cert_dir/cert.sha256" "$work/original/cert.sha256"
+bash cert-node-pull.sh --config "$config"
+cp "$work/original/example.com.key" "$cert_dir/example.com.key"
+build_report_for_domain_ids d sync 0
+python3 - "$REPORT_JSON" <<'PY'
+import json, sys
+item = json.load(open(sys.argv[1]))["items"][0]
+assert item["status"] == "error" and not item["deployedSha256"]
+PY
+mkdir "$cert_dir/.deploy-completed.Abc123"
+cp "$cert_dir/example.com.key" "$cert_dir/.deploy-completed.Abc123/key"
+bash cert-node-pull.sh --config "$config"
+cmp "$cert_dir/example.com.key" "$work/incoming/example.com.key"
+[[ ! -d "$cert_dir/.deploy-completed.Abc123" ]]
+if "$PULL_SCRIPT" --inspect other.example.com "$cert_dir/example.com.cer" "$cert_dir/example.com.key"; then
+    echo 'accepted an unrelated SAN' >&2
+    exit 1
+fi
+
+# OpenSSL 3.4+ can set both validity boundaries directly.
+if openssl x509 -help 2>&1 | grep -- '-not_before' >/dev/null; then
+    for year in 2000 2090; do
+        openssl x509 -in "$cert_dir/example.com.cer" -signkey "$cert_dir/example.com.key" \
+            -not_before "${year}0101000000Z" -not_after "${year}0201000000Z" -out "$work/dated.cer"
+        if "$PULL_SCRIPT" --inspect example.com "$work/dated.cer" "$cert_dir/example.com.key" 2>"$work/invalid"; then
+            echo 'accepted a certificate outside its validity window' >&2
+            exit 1
+        fi
+        grep -q '证书已过期或尚未生效' "$work/invalid"
+    done
+fi
+
+# Test real SNI handshakes against both the new and the previous leaf on loopback.
+export -f build_report_for_domain_ids
+python3 - "$work" <<'PY'
+import json, os, socket, ssl, subprocess, sys, threading
+from pathlib import Path
+
+for folder, expected in [("incoming", True), ("original", False)]:
+    root = Path(sys.argv[1]) / folder
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(root / "example.com.cer", root / "example.com.key")
+    seen = []
+    ctx.set_servername_callback(lambda sock, host, context: seen.append(host))
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(5)
+        def serve():
+            for _ in range(1 if expected else 3):
+                with server.accept()[0] as conn, ctx.wrap_socket(conn, server_side=True):
+                    pass
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        subprocess.run(["bash", "-c", "build_report_for_domain_ids d sync 0"], check=True,
+                       env={**os.environ, "TLS_PROBE_PORT": str(server.getsockname()[1])}, timeout=12)
+        thread.join(timeout=6)
+        item = json.load(open(os.environ["REPORT_JSON"]))["items"][0]
+        assert seen and set(seen) == {"example.com"}
+        assert item["tlsVerified"] is expected and item["deployedSha256"], item
+        assert item["status"] == ("synced" if expected else "error"), item
+PY
 
 # Retention keeps matching versions even when the certificate directory has spaces.
 # shellcheck source=/dev/null

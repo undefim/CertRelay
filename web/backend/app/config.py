@@ -22,6 +22,10 @@ class AppConfig:
     allow_origins: list[str]
     node_heartbeat_interval_seconds: int
     node_offline_missed_heartbeats: int
+    backup_dir: Path
+    backup_recipient: str
+    backup_hours: int
+    backup_keep: int
     default_acme_home: str | None = None
     event_retention_days: int = 14
     job_retention_days: int = 30
@@ -52,6 +56,10 @@ def load_config() -> AppConfig:
 
     return AppConfig(
         data_dir=data_dir,
+        backup_dir=Path(os.getenv("SSL_SYNC_BACKUP_DIR", str(data_dir / "backups"))).expanduser(),
+        backup_recipient=os.getenv("SSL_SYNC_BACKUP_RECIPIENT", "").strip(),
+        backup_hours=max(1, int(os.getenv("SSL_SYNC_BACKUP_HOURS", "24"))),
+        backup_keep=max(1, int(os.getenv("SSL_SYNC_BACKUP_KEEP", "7"))),
         db_path=db_path,
         log_dir=log_dir,
         runtime_config_dir=runtime_config_dir,

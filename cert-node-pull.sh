@@ -17,6 +17,44 @@ IFS=$'\n\t'
 # `nginx -t` 与手动登录 shell 命中的命令不同。
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:${PATH}}"
 
+# Shared by the download path, the unchanged-file check and the agent report.
+inspect_certificate() {
+    python3 - "$@" <<'PY_CERT'
+import re
+import ssl
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+domain, chain, key = sys.argv[1:]
+try:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(chain, key, password=b"")
+    details = subprocess.run(
+        ["openssl", "x509", "-in", chain, "-noout", "-dates", "-text"],
+        check=True, capture_output=True, timeout=5, text=True, errors="replace",
+    ).stdout
+    dates = dict(re.findall(r"^(notBefore|notAfter)=(.+)$", details, re.M))
+    start, end = (ssl.cert_time_to_seconds(dates[field]) for field in ("notBefore", "notAfter"))
+    if not start <= time.time() < end:
+        sys.exit("证书已过期或尚未生效")
+    san = re.search(r"X509v3 Subject Alternative Name:[^\n]*\n([^\n]+)", details)
+    names = {entry.strip().lower() for entry in san[1].split(",")} if san else set()
+    if not {"dns:" + domain.lower(), "dns:*." + domain.lower()} <= names:
+        sys.exit("证书 SAN 必须同时覆盖根域名及其泛域名")
+    print(datetime.fromtimestamp(end, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+    sys.exit("证书或私钥无法读取、格式无效或密钥不匹配")
+PY_CERT
+}
+
+if [[ "${1:-}" == --inspect ]]; then
+    shift
+    inspect_certificate "$@"
+    exit 0
+fi
+
 # ── 0. 加载配置 ───────────────────────────────────────────────────────────────
 CONFIG_FILE="/etc/default/cert-node"
 while [[ $# -gt 0 ]]; do
@@ -109,13 +147,24 @@ tail_cmd_output() {
     printf '%s\n' "${output}" | tail -n 20
 }
 
+use_transient_service() {
+    [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]] || return 1
+    local version
+    version="$(systemctl --version 2>/dev/null)" || version=""
+    if [[ "$version" =~ ^systemd[[:space:]]+([0-9]+) ]] && (( BASH_REMATCH[1] >= 236 )); then
+        return 0
+    fi
+    log "WARN" "systemd 版本低于 236 或无法检测，将在沙箱内执行服务命令，写入可能受限"
+    return 1
+}
+
 run_service_cmd() {
     local label="$1"
     local cmd="$2"
     local output status=0
 
-    if [[ "${CERT_SYNC_SYSTEMD:-0}" == 1 && "${SERVICE_COMMANDS_IN_SANDBOX:-0}" != 1 ]]; then
-        output="$(systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    if use_transient_service; then
+        output="$(systemd-run --quiet --wait --pipe --collect \
             --property=PartOf=cert-puller.service --property=RuntimeMaxSec=2min --property=TimeoutStopSec=5s \
             --setenv="PATH=${PATH}" --setenv="CERT_SYNC_CHANGED_DOMAINS=${CERT_SYNC_CHANGED_DOMAINS:-}" \
             /bin/bash -c "${cmd//\$/\$\$}" </dev/null 2>&1)" || status=$?
@@ -376,6 +425,7 @@ commit_certificate() {
         if ! cp -p -- "${old}/${domain}.key" "${cert_dir}/privkey.pem.bak.${timestamp}" ||
             ! cp -p -- "${old}/${domain}.cer" "${cert_dir}/fullchain.pem.bak.${timestamp}"; then
             log "WARN" "[${domain}] 保存证书备份失败: ${committed}"
+            rm -rf -- "$committed" || return 1
             return 0
         fi
         prune_certificate_backups "${cert_dir}" || log "WARN" "[${domain}] 清理证书备份失败"
@@ -401,6 +451,18 @@ cleanup_run() {
 #   0 = 已更新（需要 reload）
 #   2 = 无变化（SHA256 一致，跳过）
 #   1 = 错误
+copy_local_backup() {
+    local dir="$1" dest="$2" digest="$3" chain key
+    for chain in "$dir"/fullchain.pem.bak.*; do
+        key="$dir/privkey.pem.bak.${chain##*.bak.}"
+        [[ -f "$chain" && ! -L "$chain" && -f "$key" && ! -L "$key" ]] || continue
+        [[ "$(sha256sum "$chain" | awk '{print $1}')" == "$digest" ]] || continue
+        install -m 600 "$chain" "$dest/fullchain.pem" &&
+            install -m 600 "$key" "$dest/privkey.pem" && return 0
+    done
+    return 1
+}
+
 process_domain() {
     local domain="$1"
     local cert_dir="${CERT_BASE_DIR}/${domain}"
@@ -408,12 +470,20 @@ process_domain() {
     local sha256_file="${cert_dir}/cert.sha256"
 
     restore_certificate "${domain}" || return 1
+    local leftover
+    for leftover in "$cert_dir"/.deploy-completed.??????; do
+        [[ -d "$leftover" && ! -L "$leftover" ]] || continue
+        rm -rf -- "$leftover" || return 1
+    done
     install -d -m 700 "${tmp_dir}" || return 1
     log "INFO" "---- 检查域名: *.${domain} ----"
 
     # 5a. 预检：拉取远程 SHA256
     local remote_sha256_tmp="${tmp_dir}/remote.sha256"
-    if ! fetch_remote_sha256 "${domain}" "${remote_sha256_tmp}"; then
+    if [[ -n "${CERT_ROLLBACK_SHA:-}" ]]; then
+        [[ "$CERT_ROLLBACK_SHA" =~ ^[a-f0-9]{64}$ ]] || return 1
+        printf '%s' "$CERT_ROLLBACK_SHA" > "$remote_sha256_tmp" || return 1
+    elif ! fetch_remote_sha256 "${domain}" "${remote_sha256_tmp}"; then
         send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 无法获取 SHA256: ${domain}" \
             "请检查 WebDAV 或 Master API 拉取通道可用性"
         cleanup_tmp "${tmp_dir}"
@@ -421,23 +491,45 @@ process_domain() {
     fi
     local remote_sha256; remote_sha256="$(tr -d '[:space:]' < "${remote_sha256_tmp}")"
 
+    if [[ -n "${CERT_ASSIGNMENT_SNAPSHOT:-}" && -z "${CERT_ROLLBACK_SHA:-}" ]]; then
+        local expected
+        expected="$(awk -F '\t' -v domain="$domain" '$2 == domain { print $3; exit }' "$CERT_ASSIGNMENT_SNAPSHOT")" || return 1
+        if [[ "$expected" != "$remote_sha256" ]]; then
+            log "ERROR" "[$domain] 分配后证书版本发生变化，等待重新下发"
+            return 1
+        fi
+    fi
+    if [[ "${CERT_REPAIR_ONLY:-0}" == 1 ]] && ! grep -Fxq -- "$remote_sha256" "$sha256_file"; then
+        log "INFO" "[$domain] 版本变化，等待 Master 分批下发"
+        return 2
+    fi
+
     # 5b. 对比本地 SHA256（一致则静默跳过）
     if [[ -f "${sha256_file}" && -s "${cert_dir}/${domain}.key" && -s "${cert_dir}/${domain}.cer" ]]; then
         local local_sha256; local_sha256="$(tr -d '[:space:]' < "${sha256_file}")"
         local local_chain_sha
         local_chain_sha="$(sha256sum "${cert_dir}/${domain}.cer" | awk '{print $1}')" || return 1
         if [[ "${remote_sha256}" == "${local_sha256}" && "${remote_sha256}" == "${local_chain_sha}" ]]; then
-            log "INFO" "[${domain}] SHA256 一致，无需更新"
-            cleanup_tmp "${tmp_dir}"
-            return 2  # 特殊返回值：跳过
+            if inspect_certificate "$domain" "$cert_dir/$domain.cer" "$cert_dir/$domain.key" >/dev/null; then
+                log "INFO" "[$domain] SHA256 一致且证书及私钥有效，无需更新"
+                cleanup_tmp "$tmp_dir"
+                return 2
+            fi
+            log "WARN" "[$domain] 本地证书或私钥异常，重新拉取"
+        else
+            log "INFO" "[$domain] SHA256 变化，触发更新"
         fi
-        log "INFO" "[${domain}] SHA256 变化，触发更新"
     else
         log "INFO" "[${domain}] 首次部署"
     fi
 
     # 5c. 下载证书文件
-    if ! fetch_cert_files "${domain}" "${tmp_dir}"; then
+    if [[ -n "${CERT_ROLLBACK_SHA:-}" ]]; then
+        if ! copy_local_backup "$cert_dir" "$tmp_dir" "$remote_sha256"; then
+            log "ERROR" "[$domain] 指定的证书备份不可用"
+            return 1
+        fi
+    elif ! fetch_cert_files "${domain}" "${tmp_dir}"; then
         send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 证书下载失败: ${domain}" \
             "请检查 WebDAV 或 Master API 拉取通道可用性"
         cleanup_tmp "${tmp_dir}"; return 1
@@ -453,19 +545,13 @@ process_domain() {
     fi
     log "INFO" "[${domain}] ✅ SHA256 完整性校验通过"
 
-    # 5e. 一致性校验（公钥比对，兼容 RSA 和 ECC/ECDSA）
-    # 注意: openssl pkey 不加 -noout，否则 -noout 会抑制 -pubout 的输出
-    local key_pub cert_pub
-    key_pub="$(openssl pkey -pubout -in "${tmp_dir}/privkey.pem" 2>/dev/null | sha256sum | awk '{print $1}')" || key_pub=""
-    cert_pub="$(openssl x509 -pubkey -noout -in "${tmp_dir}/fullchain.pem" 2>/dev/null | sha256sum | awk '{print $1}')" || cert_pub=""
-    if [[ -z "${key_pub}" ]] || [[ "${key_pub}" != "${cert_pub}" ]]; then
-        log "ERROR" "[${domain}] 私钥与证书公钥不匹配 (key=${key_pub:0:12}... cert=${cert_pub:0:12}...)"
-        send_tg_msg "🚨 [ERROR] [${NODE_NAME}] 证书不匹配: ${domain}" "私钥与证书公钥不匹配，已中止"
-        cleanup_tmp "${tmp_dir}"; return 1
+    local cert_expiry
+    if ! cert_expiry="$(inspect_certificate "$domain" "$tmp_dir/fullchain.pem" "$tmp_dir/privkey.pem" 2>&1)"; then
+        log "ERROR" "[$domain] $cert_expiry"
+        send_tg_msg "[$NODE_NAME] 证书校验失败: $domain" "$cert_expiry"
+        cleanup_tmp "$tmp_dir"
+        return 1
     fi
-    log "INFO" "[${domain}] ✅ 私钥与证书一致性校验通过"
-
-    local cert_expiry; cert_expiry="$(openssl x509 -noout -enddate -in "${tmp_dir}/fullchain.pem" | cut -d= -f2)"
 
     if ! install -d -m 700 "${cert_dir}" ||
         ! stage_certificate "${domain}" "${tmp_dir}" "${remote_sha256}" "${cert_dir}"; then

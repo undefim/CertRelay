@@ -8,6 +8,7 @@ import os
 import subprocess
 import tarfile
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -80,6 +81,21 @@ def test_login_rate_limit_does_not_lock_an_account_across_ips(client):
 
     with TestClient(client.app, client=("192.0.2.11", 50000)) as second:
         assert login(second)["Authorization"].startswith("Bearer ")
+
+
+def test_blocked_address_can_still_sign_in_with_the_right_password(client, monkeypatch):
+    from app.routers import auth
+
+    async def instant(_seconds):
+        return None
+
+    monkeypatch.setattr(auth, "_pause", instant)
+    with TestClient(client.app, client=("192.0.2.20", 50000)) as peer:
+        for _ in range(5):
+            assert peer.post("/api/auth/login", json={"username": "admin", "password": "invalid"}).status_code == 401
+        blocked = peer.post("/api/auth/login", json={"username": "admin", "password": "invalid"})
+        assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) > 0
+        assert login(peer)["Authorization"].startswith("Bearer ")
 
 
 def test_domain_validation_and_provider_switch(client):
@@ -294,3 +310,50 @@ def test_changed_node_assets_require_a_new_release_version():
     prior["version"] = "2026.12.02.2"
     verify_release_version(json.dumps(prior).encode(), current)
     assert agent_update_available(prior["version"])
+
+def test_login_ipv6_prefix_and_account_delay(client, monkeypatch):
+    from app.routers import auth
+    assert auth._login_bucket("2001:db8::10") == auth._login_bucket("2001:db8::20")
+    assert auth._login_bucket("2001:db8::10") != auth._login_bucket("2001:db8:0:1::10")
+    assert auth._login_bucket("::ffff:192.0.2.1") == auth._login_bucket("192.0.2.1")
+    delays = []
+
+    async def record(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(auth, "time", SimpleNamespace(time=lambda: 1000))
+    monkeypatch.setattr(auth, "_pause", record)
+    for i in range(6):
+        with TestClient(client.app, client=(f"192.0.2.{i+1}", 50000)) as peer:
+            assert peer.post("/api/auth/login", json={"username": "admin", "password": "bad"}).status_code == 401
+    assert delays == [0.25]
+    login(client)
+    assert delays == [0.25, 0.5]
+    login(client)
+    assert len(delays) == 2
+
+
+def test_node_release_matches_checked_in_manifest():
+    manifest = Path(__file__).resolve().parents[3] / "release" / "agent-manifest.json"
+    current = release_manifest()
+    verify_release_version(manifest.read_bytes(), current)
+    assert json.loads(manifest.read_bytes()) == json.loads(current), "Refresh release/agent-manifest.json"
+
+
+def test_admin_audit_is_authenticated_paginated_and_excludes_secrets(client):
+    assert client.get("/api/admin/audit").status_code == 401
+    headers = login(client)
+    response = client.post("/api/admin/dns-channels?private=secret-query", headers=headers, json={
+        "name": "DNS", "provider": "dns_cf", "credentials": {"CF_Token": "secret-value"},
+    })
+    assert response.is_success
+    assert client.delete("/api/admin/nodes/nonexistent", headers=headers).status_code == 404
+    audit = client.get("/api/admin/audit", headers=headers)
+    assert audit.is_success
+    data = audit.json()
+    assert data[0]["status"] == 404 and data[0]["target"] == "nonexistent"
+    assert data[1]["operation"] == "admin/dns-channels" and data[1]["actor"] == "admin"
+    assert data[2]["operation"] == "auth/login"
+    assert all(s not in audit.text for s in ["original-password", "secret-value", "secret-query", headers["Authorization"]])
+    older = client.get("/api/admin/audit", params={"before": data[1]["id"]}, headers=headers)
+    assert older.json() == data[2:]

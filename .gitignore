@@ -22,5 +22,11 @@ __pycache__/
 *.py[cod]
 web/backend/.data/
 web/backend/.logs/
+web/backend/.venv/
+.venv/
 
 /acme/
+
+*.age
+*.agekey
+/recovered*/

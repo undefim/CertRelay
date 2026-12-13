@@ -1,3 +1,14 @@
+---
+AIGC:
+  ContentProducer: '001191110102MAD55U9H0F10002'
+  ContentPropagator: '001191110102MAD55U9H0F10002'
+  Label: '1'
+  ProduceID: 'b9818c93-58fa-4750-8220-8805c92310d2'
+  PropagateID: 'b9818c93-58fa-4750-8220-8805c92310d2'
+  ReservedCode1: '0aae6a8c-ad2f-4f46-b385-abd0e62f26e9'
+  ReservedCode2: '0aae6a8c-ad2f-4f46-b385-abd0e62f26e9'
+---
+
 # Walkthrough
 
 这份文档记录当前这版 SSL Sync Web 控制台的实现重点，方便合并前快速复盘。
@@ -122,3 +133,5 @@ bash -n install.sh
 
 - 暂无完整自动化端到端测试
 - Node 命令执行依赖 timer 轮询，不是秒级即时推送
+
+> AI生成

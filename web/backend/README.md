@@ -1,3 +1,14 @@
+---
+AIGC:
+  ContentProducer: '001191110102MAD55U9H0F10002'
+  ContentPropagator: '001191110102MAD55U9H0F10002'
+  Label: '1'
+  ProduceID: '6575d1c9-6aed-4cb0-a30e-7223bedec4c4'
+  PropagateID: '6575d1c9-6aed-4cb0-a30e-7223bedec4c4'
+  ReservedCode1: 'c0852fa4-1e98-4f4a-a572-64ecc48943f5'
+  ReservedCode2: 'c0852fa4-1e98-4f4a-a572-64ecc48943f5'
+---
+
 # SSL Sync Master Backend
 
 `web/backend` 是 Master Web 控制台的后端，基于 FastAPI + SQLite。
@@ -100,3 +111,5 @@ Web 控制台通过后台接口向节点排队命令：
 - 如果运行时 `ACME Home` 目录为空，系统会自动补齐
 - Node API 模式下，节点执行摘要会回传给 Master，由 Master 统一写任务日志并推送 Telegram
 - 受管节点从 Master API 获取证书。传统独立节点使用本机配置的 WebDAV 只读凭据
+
+> AI生成

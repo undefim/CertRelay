@@ -152,6 +152,7 @@ class AcmeSettings(BaseModel):
 
 
 class NodeAccessSettings(BaseModel):
+    batchSize: int = Field(default=3, ge=1, le=100)
     publicBaseUrl: str = ""
 
 
@@ -200,6 +201,8 @@ class BackupNode(BaseModel):
 
 
 class BackupAssignment(BaseModel):
+    pausedRelease: str | None = None
+    rollbackSha256: str | None = None
     id: str
     nodeId: str
     domainId: str
@@ -231,7 +234,17 @@ class NodeHeartbeat(BaseModel):
     hasUpgradeKey: bool | None = None
 
 
+CertificateDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class RollbackRequest(BaseModel):
+    domainId: str
+    sha256: CertificateDigest
+
+
 class NodeReportItem(BaseModel):
+    backupSha256: list[CertificateDigest] = Field(default_factory=list, max_length=3)
+    tlsVerified: bool | None = None
     domainId: str
     domainName: str | None = None
     deployedSha256: str | None = None
