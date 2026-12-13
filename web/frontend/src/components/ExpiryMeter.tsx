@@ -6,7 +6,7 @@ const CERT_LIFETIME_DAYS = 90;
 
 const barClass = {
   success: "bg-success",
-  warning: "bg-amber-500",
+  warning: "bg-warning",
   danger: "bg-destructive",
   info: "bg-primary",
   neutral: "bg-muted-foreground/40",

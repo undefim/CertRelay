@@ -1,16 +1,41 @@
 /* eslint-disable no-useless-escape */
 import type { CertNode, DnsChannel, Domain, Job, Settings, SystemEvent, NodeAssignment, NodeDetailResponse } from "../types/api";
 
-const LATEST_AGENT_VERSION = "2026.08.15.1";
+const LATEST_AGENT_VERSION = "2026.12.02.3";
+
+// In-memory Mock Store
+const DAY = 86400000;
+const mockDomain = (id: string, domain: string, days: number | null, status: Domain['status'] = 'active', channel = 'c1'): Domain => ({
+  id, domain, enabled: true, dnsChannelId: channel,
+  expiresAt: days === null ? null : new Date(Date.now() + DAY * days + 3600000).toISOString(),
+  daysRemaining: days,
+  lastIssuedAt: days === null ? null : new Date(Date.now() - DAY * (90 - days)).toISOString(),
+  lastSyncAt: new Date().toISOString(),
+  certSha256: days === null ? null : Math.abs(Math.sin(days + id.length) * 1e16).toString(16).slice(0, 12),
+  status,
+});
 
 // In-memory Mock Store
 let domains: Domain[] = [
-  { id: 'd1', domain: 'example.com', enabled: true, dnsChannelId: 'c1', expiresAt: new Date(Date.now() + 86400000 * 30).toISOString(), daysRemaining: 30, lastIssuedAt: new Date(Date.now() - 86400000 * 60).toISOString(), lastSyncAt: new Date().toISOString(), certSha256: 'a1b2c3d4e5f6', status: 'active' },
-  { id: 'd2', domain: 'test.io', enabled: true, dnsChannelId: 'c2', expiresAt: new Date(Date.now() + 86400000 * 5).toISOString(), daysRemaining: 5, lastIssuedAt: new Date(Date.now() - 86400000 * 85).toISOString(), lastSyncAt: new Date().toISOString(), certSha256: 'b2c3d4e5f6g7', status: 'expiring' },
+  mockDomain('d1', 'example.com', 30),
+  mockDomain('d2', 'test.io', 5, 'expiring', 'c2'),
+  mockDomain('d3', 'api.example.com', 12, 'expiring'),
+  mockDomain('d4', 'shop.example.com', 12, 'expiring'),
+  mockDomain('d5', 'cdn.example.net', 41),
+  mockDomain('d6', 'mail.example.org', 58, 'active', 'c2'),
+  mockDomain('d7', 'status.example.com', 63),
+  mockDomain('d8', 'admin.example.com', 63),
+  mockDomain('d9', 'docs.example.io', 77, 'active', 'c2'),
+  mockDomain('d10', 'grafana.internal.example.com', 2, 'error'),
+  mockDomain('d11', 'vpn.example.net', 86),
+  mockDomain('d12', 'blog.example.org', 19, 'expiring', 'c2'),
+  { ...mockDomain('d13', 'legacy.example.com', 70), enabled: false },
 ];
 
 let nodes: CertNode[] = [
   { id: 'n1', name: 'web-node-01', ip: '203.0.113.10', isOnline: true, lastHeartbeatAt: new Date().toISOString(), offlineAt: null, agentVersion: LATEST_AGENT_VERSION, latestAgentVersion: LATEST_AGENT_VERSION, updateAvailable: false, supportsSelfUpdate: true, certDir: '/etc/nginx/ssl', assignedDomainsCount: 2, lastError: null },
+  { id: 'n3', name: 'edge-hk-01', ip: '198.51.100.24', isOnline: true, lastHeartbeatAt: new Date(Date.now() - 42000).toISOString(), offlineAt: null, agentVersion: LATEST_AGENT_VERSION, latestAgentVersion: LATEST_AGENT_VERSION, updateAvailable: false, supportsSelfUpdate: true, certDir: '/etc/nginx/ssl', assignedDomainsCount: 6, lastError: null },
+  { id: 'n4', name: 'edge-sg-02', ip: '198.51.100.31', isOnline: true, lastHeartbeatAt: new Date(Date.now() - 95000).toISOString(), offlineAt: null, agentVersion: '2026.11.20.1', latestAgentVersion: LATEST_AGENT_VERSION, updateAvailable: true, supportsSelfUpdate: true, certDir: '/etc/caddy/certs', assignedDomainsCount: 4, lastError: null },
   { id: 'n2', name: 'db-node-01', ip: '203.0.113.11', isOnline: false, lastHeartbeatAt: new Date(Date.now() - 86400000).toISOString(), offlineAt: new Date(Date.now() - 86400000 + 750000).toISOString(), agentVersion: '2026.05.15', latestAgentVersion: LATEST_AGENT_VERSION, updateAvailable: true, supportsSelfUpdate: false, certDir: '/etc/nginx/ssl', assignedDomainsCount: 1, lastError: 'Connection timeout' },
 ];
 
@@ -34,7 +59,7 @@ let settings: Settings = {
   webdav: { url: 'https://dav.example.com', auth: 'user:pass' },
   telegram: { botToken: '123:abc', chatId: '-100123' },
   acme: { acmeHome: '/root/.acme.sh', stagingBase: "/tmp/acme_staging", defaultRenewDays: 20, defaultCa: 'letsencrypt', accountEmail: '' },
-  node: { publicBaseUrl: 'https://ssl.example.com' },
+  node: { publicBaseUrl: 'https://ssl.example.com', batchSize: 3 },
 };
 
 const MOCK_AUTH_STORAGE_KEY = "ssl-sync-mock-auth";
@@ -173,7 +198,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 
   // Check auth
   const authHeader = (init?.headers as Record<string, string>)?.['Authorization'] || '';
-  if (!authHeader.startsWith(`Bearer ${mockAuth.token}`) && !url.includes('/auth/login') && !url.includes('/auth/status') && !url.includes('/auth/bootstrap')) {
+  if (authHeader !== `Bearer ${mockAuth.token}` && !url.includes('/auth/login') && !url.includes('/auth/status') && !url.includes('/auth/bootstrap')) {
     return createResponse({ error: 'Unauthorized' }, 401);
   }
 
@@ -195,7 +220,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         return createResponse({ error: 'Current password is required' }, 400);
       }
       if (currentPassword !== mockAuth.password) {
-        return createResponse({ error: 'Current password is incorrect' }, 401);
+        return createResponse({ error: 'Current password is incorrect' }, 400);
       }
       if (!newPassword && trimmedUsername === mockAuth.username) {
         return createResponse({ error: 'No account changes were provided' }, 400);
@@ -208,8 +233,9 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         username: trimmedUsername,
         password: typeof newPassword === 'string' && newPassword.length > 0 ? newPassword : mockAuth.password,
       };
+      mockAuth.token = `mock-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       persistMockAuth();
-      return createResponse({ username: mockAuth.username });
+      return createResponse({ username: mockAuth.username, token: mockAuth.token });
     }
 
     // Overview
@@ -224,7 +250,23 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         },
         certificates: domains,
         nodes: nodes,
-        recentEvents: []
+        automation: { checkIntervalSeconds: 3600, renewDays: settings.acme.defaultRenewDays, lastCheckAt: new Date(Date.now() - 1260000).toISOString(), pendingDeployments: 1 },
+        rollouts: domains.filter(d => d.enabled && d.certSha256).map((d, i) => ({
+          domainId: d.id, domain: d.domain,
+          total: d.id === 'd1' ? 2 : 1 + (i % 3),
+          completed: d.id === 'd1' ? 1 : 1 + (i % 3) - (d.id === 'd10' ? 1 : 0),
+          wave: null, waves: 1, paused: false, held: [],
+          waiting: d.id === 'd1' ? ['n2'] : [],
+          failed: d.id === 'd10' ? ['n1'] : [],
+          verified: d.id === 'd1' ? 1 : 1 + (i % 3) - (d.id === 'd10' ? 1 : 0),
+        })),
+        recentEvents: [
+          { id: 'e1', type: 'deploy_failed', level: 'error', message: 'grafana.internal.example.com 部署到 web-node-01 失败：nginx -t 校验未通过', createdAt: new Date(Date.now() - 540000).toISOString(), payload: {} },
+          { id: 'e2', type: 'cert_expiring', level: 'warning', message: 'test.io 证书将在 5 天后到期', createdAt: new Date(Date.now() - 1800000).toISOString(), payload: {} },
+          { id: 'e3', type: 'job_finished', level: 'success', message: 'example.com 续期完成，新指纹 a1b2…e5f6', createdAt: new Date(Date.now() - 5400000).toISOString(), payload: {} },
+          { id: 'e4', type: 'deploy_success', level: 'success', message: 'api.example.com 已部署到 3 个节点', createdAt: new Date(Date.now() - 7200000).toISOString(), payload: {} },
+          { id: 'e5', type: 'node_notify_failed', level: 'warning', message: '无法通知 db-node-01 拉取证书：连接超时', createdAt: new Date(Date.now() - 86000000).toISOString(), payload: {} },
+        ]
       });
     }
 

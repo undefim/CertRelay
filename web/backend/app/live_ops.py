@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import hashlib
 import os
 import signal
 import shutil
 import subprocess
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,8 +17,9 @@ from typing import Any, Callable
 from urllib import error, request
 from uuid import uuid4
 
+from .schemas import validate_credentials, validate_domain, validate_provider
 from .config import AppConfig
-from .db import Database, loads_object, merged_settings
+from .db import Database, dumps, loads_object, merged_settings
 from .timeutil import iso_now
 
 
@@ -30,6 +33,35 @@ class DomainBundle:
     sha256: str
     expires_at: str
     work_dir: Path
+
+
+ACME_WRITE_LOCK_TIMEOUT_SECONDS = 30
+ACME_LOCK_RETRY_SECONDS = 0.1
+
+
+@contextmanager
+def _acme_files(config: AppConfig):
+    with open(f"{config.db_path}.acme.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+
+
+@asynccontextmanager
+async def _acme_write_lock(config: AppConfig):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ACME_WRITE_LOCK_TIMEOUT_SECONDS
+    with open(f"{config.db_path}.acme.lock", "a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise RuntimeError("Certificate files are busy. Retry the operation shortly.") from exc
+                await asyncio.sleep(min(remaining, ACME_LOCK_RETRY_SECONDS))
+            else:
+                break
+        yield
 
 
 def webdav_probe(settings: dict[str, Any]) -> None:
@@ -72,8 +104,8 @@ def upload_domain_bundle(settings: dict[str, Any], domain: str, bundle: DomainBu
 
     remote_dir = f"{base_url}/{domain}"
     _webdav_request(f"{remote_dir}/", auth, method="MKCOL", ok_statuses={201, 405})
-    _upload_file(f"{remote_dir}/{domain}.key", auth, bundle.key_file)
     _upload_file(f"{remote_dir}/{domain}.cer", auth, bundle.chain_file)
+    _upload_file(f"{remote_dir}/{domain}.key", auth, bundle.key_file)
     _upload_file(f"{remote_dir}/{domain}.sha256", auth, sha_file)
 
 
@@ -86,23 +118,24 @@ async def run_domain_script(
     telegram_enabled: bool = True,
     line_logger: LogWriter | None = None,
 ) -> DomainBundle:
-    domain, settings, channel = _domain_context(db, domain_id)
-    runtime_config = _write_runtime_master_config(
-        config,
-        domain["domain"],
-        settings,
-        channel,
-        telegram_enabled=telegram_enabled,
-    )
-    args = ["bash", str(config.master_script), "--config", str(runtime_config), "--domain", domain["domain"]]
-    if force_reissue:
-        args.append("--force-reissue")
+    async with _acme_write_lock(config):
+        domain, settings, channel = _domain_context(db, domain_id)
+        runtime_config = _write_runtime_master_config(
+            config,
+            domain["domain"],
+            settings,
+            channel,
+            telegram_enabled=telegram_enabled,
+        )
+        args = ["bash", str(config.master_script), "--config", str(runtime_config), "--domain", domain["domain"]]
+        if force_reissue:
+            args.append("--force-reissue")
 
-    exit_code, output = await _run_process(args, line_logger=line_logger)
-    if exit_code != 0:
-        raise RuntimeError(_tail_output(output, fallback=f"cert-master-sync exited with code {exit_code}"))
+        exit_code, output = await _run_process(args, line_logger=line_logger)
+        if exit_code != 0:
+            raise RuntimeError(_tail_output(output, fallback=f"cert-master-sync exited with code {exit_code}"))
 
-    return await asyncio.to_thread(extract_domain_bundle, config, settings, domain["domain"])
+        return await asyncio.to_thread(_copy_domain_bundle, config, settings, domain["domain"])
 
 
 async def test_dns_channel_live(
@@ -112,94 +145,88 @@ async def test_dns_channel_live(
     *,
     line_logger: LogWriter | None = None,
 ) -> None:
-    channel = db.query_one("SELECT * FROM dns_channels WHERE id = ?", (channel_id,))
-    if channel is None:
-        raise ValueError("DNS channel not found")
+    async with _acme_write_lock(config):
+        channel = db.query_one("SELECT * FROM dns_channels WHERE id = ?", (channel_id,))
+        if channel is None:
+            raise ValueError("DNS channel not found")
 
-    domain = db.query_one(
-        "SELECT * FROM domains WHERE dns_channel_id = ? ORDER BY domain LIMIT 1",
-        (channel_id,),
-    )
-    if domain is None:
-        raise ValueError("No domain is bound to this DNS channel. Assign a domain first for a real DNS test.")
+        domain = db.query_one(
+            "SELECT * FROM domains WHERE dns_channel_id = ? ORDER BY domain LIMIT 1",
+            (channel_id,),
+        )
+        if domain is None:
+            raise ValueError("No domain is bound to this DNS channel. Assign a domain first for a real DNS test.")
 
-    settings = _settings(db)
-    real_acme_home_text = str(settings.get("acme", {}).get("acmeHome") or "").strip()
-    if not real_acme_home_text:
-        raise ValueError("ACME Home path is empty")
-    real_acme_home = Path(real_acme_home_text).expanduser()
-    _ensure_acme_home_seeded(config, real_acme_home)
+        settings = _settings(db)
+        real_acme_home_text = str(settings.get("acme", {}).get("acmeHome") or "").strip()
+        if not real_acme_home_text:
+            raise ValueError("ACME Home path is empty")
+        real_acme_home = Path(real_acme_home_text).expanduser()
+        _ensure_acme_home_seeded(config, real_acme_home)
 
-    temp_acme_home = Path(mkdtemp(prefix="ssl-sync-dns-test-", dir=str(config.runtime_tmp_dir))) / ".acme.sh"
-    temp_acme_home.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(real_acme_home, temp_acme_home, dirs_exist_ok=True)
-    runtime_config = _write_runtime_master_config(
-        config,
-        domain["domain"],
-        settings,
-        channel,
-        telegram_enabled=False,
-        acme_home_override=temp_acme_home,
-    )
-    args = [
-        "bash",
-        str(config.master_script),
-        "--config",
-        str(runtime_config),
-        "--domain",
-        domain["domain"],
-        "--dns-test",
-        "--no-telegram",
-    ]
+        temp_acme_home = Path(mkdtemp(prefix="ssl-sync-dns-test-", dir=str(config.runtime_tmp_dir))) / ".acme.sh"
+        temp_acme_home.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(real_acme_home, temp_acme_home, dirs_exist_ok=True)
+        runtime_config = _write_runtime_master_config(
+            config,
+            domain["domain"],
+            settings,
+            channel,
+            telegram_enabled=False,
+            acme_home_override=temp_acme_home,
+        )
+        args = [
+            "bash",
+            str(config.master_script),
+            "--config",
+            str(runtime_config),
+            "--domain",
+            domain["domain"],
+            "--dns-test",
+            "--no-telegram",
+        ]
 
-    try:
-        exit_code, output = await _run_process(args, line_logger=line_logger)
-        if exit_code != 0:
-            raise RuntimeError(_tail_output(output, fallback=f"dns test exited with code {exit_code}"))
-    finally:
-        shutil.rmtree(temp_acme_home.parent, ignore_errors=True)
+        try:
+            exit_code, output = await _run_process(args, line_logger=line_logger)
+            if exit_code != 0:
+                raise RuntimeError(_tail_output(output, fallback=f"dns test exited with code {exit_code}"))
+        finally:
+            shutil.rmtree(temp_acme_home.parent, ignore_errors=True)
 
 
 def extract_domain_bundle(config: AppConfig, settings: dict[str, Any], domain: str) -> DomainBundle:
-    acme_home_text = str(settings.get("acme", {}).get("acmeHome") or "").strip()
-    if not acme_home_text:
-        raise ValueError("ACME Home path is empty")
-    acme_home = Path(acme_home_text).expanduser()
-    _ensure_acme_home_seeded(config, acme_home)
-    acme_bin = acme_home / "acme.sh"
-    if not acme_bin.exists():
-        raise RuntimeError(f"acme.sh not found at {acme_bin}")
+    with _acme_files(config):
+        return _copy_domain_bundle(config, settings, domain)
 
-    work_dir = Path(mkdtemp(prefix=f"ssl-sync-bundle-{domain.replace('.', '-')}-"))
+
+def _copy_domain_bundle(config: AppConfig, settings: dict[str, Any], domain: str) -> DomainBundle:
+    domain = validate_domain(domain)
+    home = str(settings.get("acme", {}).get("acmeHome") or "").strip()
+    if not home:
+        raise ValueError("ACME Home path is empty")
+    acme_home = Path(home).expanduser()
+    for name, suffix in ((f"*.{domain}", "_ecc"), (domain, "_ecc"), (f"*.{domain}", ""), (domain, "")):
+        acme_dir = acme_home / f"{name}{suffix}"
+        original_key = acme_dir / f"{name}.key"
+        original_chain = acme_dir / "fullchain.cer"
+        if original_key.is_file() and original_chain.is_file():
+            break
+    else:
+        raise FileNotFoundError(f"No ACME certificate bundle for {domain}")
+
+    work_dir = Path(mkdtemp(prefix="ssl-sync-bundle-", dir=config.runtime_tmp_dir))
     key_file = work_dir / f"{domain}.key"
     chain_file = work_dir / f"{domain}.cer"
-
-    completed = subprocess.run(
-        [
-            str(acme_bin),
-            "--install-cert",
-            "-d",
-            f"*.{domain}",
-            "--home",
-            str(acme_home),
-            "--key-file",
-            str(key_file),
-            "--fullchain-file",
-            str(chain_file),
-        ],
-        check=False,
-        timeout=120,
-        capture_output=True,
-        text=True,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(_tail_output(completed.stdout + completed.stderr, fallback="Failed to export certificate bundle"))
-    if not key_file.exists() or not chain_file.exists():
-        raise RuntimeError("acme.sh export completed but certificate files are missing")
-
-    sha256 = hashlib.sha256(chain_file.read_bytes()).hexdigest()
-    expires_at = _read_certificate_expiry(chain_file)
-    return DomainBundle(key_file=key_file, chain_file=chain_file, sha256=sha256, expires_at=expires_at, work_dir=work_dir)
+    try:
+        shutil.copyfile(original_key, key_file)
+        key_file.chmod(0o600)
+        shutil.copyfile(original_chain, chain_file)
+        sha256 = hashlib.sha256(chain_file.read_bytes()).hexdigest()
+        expires_at = _read_certificate_expiry(chain_file)
+        return DomainBundle(key_file, chain_file, sha256, expires_at, work_dir)
+    except BaseException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
 
 
 def cleanup_bundle(bundle: DomainBundle | None) -> None:
@@ -220,36 +247,73 @@ def update_domain_state(
     last_issued_at = now if mark_issued else None
     last_sync_at = now if mark_synced else None
 
-    row = db.query_one("SELECT * FROM domains WHERE id = ?", (domain_id,))
-    if row is None:
-        raise ValueError("Domain not found")
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM domains WHERE id=?", (domain_id,)).fetchone():
+            raise ValueError("Domain not found")
 
-    db.execute(
-        """
-        UPDATE domains
-        SET cert_sha256 = ?,
-            expires_at = ?,
-            last_issued_at = COALESCE(?, last_issued_at),
-            last_sync_at = COALESCE(?, last_sync_at),
-            status = 'active',
-            last_error = NULL,
-            updated_at = ?
-        WHERE id = ?
-        """,
-        (bundle.sha256, bundle.expires_at, last_issued_at, last_sync_at, now, domain_id),
-    )
-    db.execute(
-        """
-        UPDATE node_assignments
-        SET desired_sha256 = ?,
-            expires_at = ?,
-            status = CASE WHEN deployed_sha256 = ? THEN 'synced' ELSE 'pending' END,
-            last_error = NULL,
-            updated_at = ?
-        WHERE domain_id = ?
-        """,
-        (bundle.sha256, bundle.expires_at, bundle.sha256, now, domain_id),
-    )
+        # An offline node must never fetch a new release using the previous wave's command.
+        # Drop only this domain from those commands; the other domains in the batch still deploy.
+        stale = conn.execute(
+            """SELECT id, payload_json FROM node_commands
+               WHERE status='pending' AND type='sync_domains'
+                 AND json_extract(payload_json, '$.source') IN ('scheduler', 'xboard')
+                 AND id IN (SELECT deploy_command_id FROM node_assignments
+                            WHERE domain_id=? AND desired_sha256 <> ?)""",
+            (domain_id, bundle.sha256),
+        ).fetchall()
+        for command in stale:
+            payload = loads_object(command["payload_json"])
+            pairs = [
+                (kept_id, kept_name)
+                for kept_id, kept_name in zip(payload.get("domainIds", []), payload.get("domainNames", []))
+                if kept_id != domain_id
+            ]
+            conn.execute(
+                "UPDATE node_assignments SET deploy_command_id=NULL WHERE deploy_command_id=? AND domain_id=?",
+                (command["id"], domain_id),
+            )
+            if pairs:
+                payload["domainIds"] = [kept_id for kept_id, _ in pairs]
+                payload["domainNames"] = [kept_name for _, kept_name in pairs]
+                conn.execute(
+                    "UPDATE node_commands SET payload_json=?, updated_at=? WHERE id=? AND status='pending'",
+                    (dumps(payload), now, command["id"]),
+                )
+            else:
+                conn.execute(
+                    """UPDATE node_commands SET status='failed', completed_at=?, updated_at=?,
+                           last_error='Certificate changed before deployment. Waiting for the new rollout.'
+                       WHERE id=? AND status='pending'""",
+                    (now, now, command["id"]),
+                )
+        conn.execute(
+            """
+            UPDATE domains
+            SET cert_sha256 = ?,
+                expires_at = ?,
+                last_issued_at = COALESCE(?, last_issued_at),
+                last_sync_at = COALESCE(?, last_sync_at),
+                status = 'active',
+                last_error = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (bundle.sha256, bundle.expires_at, last_issued_at, last_sync_at, now, domain_id),
+        )
+        conn.execute(
+            """
+            UPDATE node_assignments
+            SET desired_sha256 = ?,
+                expires_at = CASE WHEN deployed_sha256 IS NULL THEN ? ELSE expires_at END,
+                status = CASE WHEN rollback_sha256 IS NOT NULL OR desired_sha256 = ? THEN status
+                              WHEN deployed_sha256 = ? THEN 'synced' ELSE 'pending' END,
+                last_error = CASE WHEN rollback_sha256 IS NOT NULL OR desired_sha256 = ? THEN last_error END,
+                updated_at = ?
+            WHERE domain_id = ?
+            """,
+            (bundle.sha256, bundle.expires_at, bundle.sha256, bundle.sha256, bundle.sha256, now, domain_id),
+        )
 
 
 def mark_domain_error(db: Database, domain_id: str, error_message: str) -> None:
@@ -321,7 +385,9 @@ def _write_runtime_master_config(
     acme_settings = settings.get("acme", {})
     webdav_settings = settings.get("webdav", {})
     telegram_settings = settings.get("telegram", {})
-    credentials = loads_object(channel.get("credentials_json"))
+    domain = validate_domain(domain)
+    provider = validate_provider(str(channel["provider"]))
+    credentials = validate_credentials(loads_object(channel.get("credentials_json")))
 
     runtime_path = config.runtime_config_dir / f"acme-master-{domain.replace('.', '_')}.conf"
     staging_base = config.runtime_tmp_dir / f"staging-{domain.replace('.', '-')}"
@@ -335,7 +401,7 @@ def _write_runtime_master_config(
 
     lines = [
         f'DOMAINS=({_shell_quote(domain)})',
-        f'DNS_PROVIDER={_shell_quote(str(channel["provider"]))}',
+        f'DNS_PROVIDER={_shell_quote(provider)}',
         f'TELEGRAM_ENABLED={_shell_quote("1" if telegram_enabled else "0")}',
         f'TG_BOT_TOKEN={_shell_quote(str(telegram_settings.get("botToken") or ""))}',
         f'TG_CHAT_ID={_shell_quote(str(telegram_settings.get("chatId") or ""))}',
@@ -350,10 +416,12 @@ def _write_runtime_master_config(
         f'ACME_ACCOUNT_EMAIL={_shell_quote(str(acme_settings.get("accountEmail") or ""))}',
     ]
     for key, value in sorted(credentials.items()):
-        lines.append(f"{key}={_shell_quote(str(value))}")
+        lines.append(f"export {key}={_shell_quote(str(value))}")
 
-    runtime_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    runtime_path.chmod(0o600)
+    fd = os.open(runtime_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write("\n".join(lines) + "\n")
     return runtime_path
 
 

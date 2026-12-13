@@ -5,20 +5,33 @@ services:
       dockerfile: web/backend/Dockerfile
     container_name: ssl-sync-master
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
-      SSL_SYNC_SECRET_KEY: "${SSL_SYNC_SECRET_KEY:-change-me-before-production}"
+      SSL_SYNC_BACKUP_RECIPIENT: "${SSL_SYNC_BACKUP_RECIPIENT:-}"
+      SSL_SYNC_BACKUP_HOURS: "${SSL_SYNC_BACKUP_HOURS:-24}"
+      SSL_SYNC_BACKUP_KEEP: "${SSL_SYNC_BACKUP_KEEP:-7}"
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-}"
+      SSL_SYNC_SECRET_KEY: "${SSL_SYNC_SECRET_KEY:?set SSL_SYNC_SECRET_KEY using openssl rand -hex 32}"
       SSL_SYNC_ADMIN_USERNAME: "${SSL_SYNC_ADMIN_USERNAME:-admin}"
-      SSL_SYNC_ADMIN_PASSWORD: "${SSL_SYNC_ADMIN_PASSWORD:-admin}"
+      SSL_SYNC_ADMIN_PASSWORD: "${SSL_SYNC_ADMIN_PASSWORD:-}"
       SSL_SYNC_LOG_LEVEL: "${SSL_SYNC_LOG_LEVEL:-INFO}"
       SSL_SYNC_NODE_HEARTBEAT_INTERVAL_SECONDS: "${SSL_SYNC_NODE_HEARTBEAT_INTERVAL_SECONDS:-150}"
+      SSL_SYNC_EVENT_RETENTION_DAYS: "${SSL_SYNC_EVENT_RETENTION_DAYS:-14}"
+      SSL_SYNC_JOB_RETENTION_DAYS: "${SSL_SYNC_JOB_RETENTION_DAYS:-30}"
       SSL_SYNC_NODE_OFFLINE_MISSED_HEARTBEATS: "${SSL_SYNC_NODE_OFFLINE_MISSED_HEARTBEATS:-5}"
     volumes:
       - ./data:/var/lib/ssl-cert-sync
       - ./logs:/var/log/ssl-cert-sync
       - ./config:/etc/ssl-cert-sync
-      - ${HOME}/.acme.sh:/root/.acme.sh
+      - ${SSL_SYNC_ACME_HOST_DIR:-./acme}:/var/lib/ssl-sync-acme
     logging:
       driver: local
       options:

@@ -20,6 +20,8 @@ import { copyText } from "../lib/clipboard";
 export function Nodes() {
   const queryClient = useQueryClient();
   const { t, formatRelative } = useI18n();
+  const [query, setQuery] = useState("");
+  const [presence, setPresence] = useState<"all" | "online" | "offline">("all");
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingNode, setEditingNode] = useState<CertNode | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
@@ -36,6 +38,10 @@ export function Nodes() {
     queryFn: () => api.get('/admin/settings'),
   });
 
+  const visibleNodes = nodes.filter(n =>
+    (presence === "all" || n.isOnline === (presence === "online")) &&
+    [n.name,n.ip,n.agentVersion].join(" ").toLowerCase().includes(query.trim().toLowerCase())
+  );
   const addForm = useForm({
     defaultValues: { name: "", certDir: "/etc/nginx/ssl" },
   });
@@ -146,11 +152,11 @@ export function Nodes() {
 
   const publicBaseUrl = resolvePublicBaseUrl();
   const installCommand = newNodeToken
-    ? `curl -fsSL ${publicBaseUrl}/api/agent.sh | bash -s -- --token ${shellQuote(newNodeToken)} --master-url ${shellQuote(publicBaseUrl)} --cert-dir ${shellQuote(newNodeCertDir)}`
+    ? `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | bash -s -- --token ${shellQuote(newNodeToken)} --master-url ${shellQuote(publicBaseUrl)} --cert-dir ${shellQuote(newNodeCertDir)}`
     : "";
   const displayInstallCommand = newNodeToken
     ? [
-        `curl -fsSL ${publicBaseUrl}/api/agent.sh | bash -s -- \\`,
+        `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | bash -s -- \\`,
         `  --token ${shellQuote(newNodeToken)} \\`,
         `  --master-url ${shellQuote(publicBaseUrl)} \\`,
         `  --cert-dir ${shellQuote(newNodeCertDir)}`,
@@ -176,9 +182,20 @@ export function Nodes() {
         </Button>
       }
     >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="filter-line">
+          {(["all","online","offline"] as const).map(value =>
+            <button key={value} aria-pressed={presence === value} onClick={() => setPresence(value)}>
+              {t(value === "all" ? "ui.allNodes" : value === "online" ? "status.online" : "status.offline")}
+              <span>{value === "all" ? nodes.length : nodes.filter(n => n.isOnline === (value === "online")).length}</span>
+            </button>)}
+        </div>
+        <Input className="sm:max-w-72" type="search" value={query} onChange={e => setQuery(e.target.value)}
+          aria-label={t("ui.nodeSearch")} placeholder={t("ui.nodeSearch")} />
+      </div>
       <Card className="gap-0 py-0">
         <CardContent className="p-0">
-          <Table className="min-w-[920px]">
+          <Table className="responsive-list list-nodes min-w-[920px]">
             <TableHeader>
               <TableRow>
                 <TableHead>{t("table.name")}</TableHead>
@@ -211,8 +228,12 @@ export function Nodes() {
                     />
                   </TableCell>
                 </TableRow>
+              ) : !visibleNodes.length ? (
+                <TableRow><TableCell colSpan={6}><EmptyState title={t("ui.noMatch")} action={
+                  <Button variant="outline" onClick={() => { setQuery(""); setPresence("all"); }}>{t("ui.clearFilters")}</Button>
+                } /></TableCell></TableRow>
               ) : (
-                nodes.map((n) => (
+                visibleNodes.map((n) => (
                   <TableRow key={n.id}>
                     <TableCell>
                       <Link to={`/nodes/${n.id}`} className="font-medium underline-offset-4 hover:text-primary hover:underline">
@@ -241,7 +262,7 @@ export function Nodes() {
                         <span className="font-mono text-xs">{n.agentVersion || t("nodes.versionUnknown")}</span>
                         {n.agentVersion && n.updateAvailable ? (
                           <StatusBadge tone="warning" className="h-5 px-2 text-[11px]">
-                            {n.supportsSelfUpdate ? t("nodes.updateAvailable") : t("nodes.manualBootstrap")}
+                            {n.supportsSelfUpdate && n.hasUpgradeKey !== false ? t("nodes.updateAvailable") : t("nodes.manualBootstrap")}
                           </StatusBadge>
                         ) : null}
                       </div>
@@ -251,7 +272,7 @@ export function Nodes() {
                           : t("nodes.latestVersionValue", { version: n.latestAgentVersion })}
                       </div>
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{n.certDir}</TableCell>
+                    <TableCell data-field={t("table.certDirectory")} className="font-mono text-xs">{n.certDir}</TableCell>
                     <TableCell className="text-muted-foreground">{t("nodes.assignedDomains", { count: n.assignedDomainsCount })}</TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-0.5">
@@ -259,8 +280,9 @@ export function Nodes() {
                           <Button
                             variant="ghost"
                             size="icon-sm"
-                            title={n.supportsSelfUpdate ? t("nodes.upgrade") : t("nodes.manualBootstrapHint")}
-                            disabled={!n.isOnline || !n.supportsSelfUpdate || (upgradeMutation.isPending && upgradeMutation.variables === n.id)}
+                            title={n.hasUpgradeKey === false ? t("nodeDetail.upgradeKeyMissing")
+                              : n.supportsSelfUpdate ? t("nodes.upgrade") : t("nodes.manualBootstrapHint")}
+                            disabled={!n.isOnline || !n.supportsSelfUpdate || n.hasUpgradeKey === false || (upgradeMutation.isPending && upgradeMutation.variables === n.id)}
                             onClick={() => upgradeMutation.mutate(n.id)}
                           >
                             <ArrowUpCircle className="text-primary" />

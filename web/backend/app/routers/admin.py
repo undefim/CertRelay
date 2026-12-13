@@ -9,12 +9,15 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response, StreamingResponse
 
-from ..agent_release import agent_update_available, latest_agent_version, supports_self_update
+from ..agent_release import agent_update_available, build_agent_bundle, latest_agent_version, supports_self_update
 from ..config import AppConfig
 from ..db import Database, dumps, loads_object, merged_settings
 from ..deps import get_db, get_event_hub
 from ..events import EventHub
-from ..jobs import append_log, create_job, finish_job, get_job, job_from_row
+from ..jobs import (
+    RUNNING_ACME_JOBS, AcmeBusyError, JobDomainMissingError, append_log, create_job, finish_job, get_job,
+    insert_running_job, job_from_row,
+)
 from ..live_ops import (
     cleanup_bundle,
     extract_domain_bundle,
@@ -34,13 +37,17 @@ from ..schemas import (
     DomainCreate,
     DomainPatch,
     NodeCommandRequest,
+    RollbackRequest,
     NodeCreate,
     NodePatch,
     SettingsPayload,
     TelegramSettings,
     WebDavSettings,
+    validate_domain,
 )
-from ..security import hash_secret, new_node_token, require_admin
+from ..node_presence import online_node_ids
+from ..scheduler import rollout_plan
+from ..security import admin_session_current, hash_secret, new_node_token, require_admin
 from ..serializers import public_assignment, public_dns_channel, public_domain, public_node
 from ..telegram import send_telegram_message
 from ..timeutil import iso_now
@@ -50,9 +57,16 @@ router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(re
 
 @router.get("/overview")
 async def overview(request: Request, db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub)) -> dict[str, Any]:
+    settings = _settings(db)
+    plans = list(rollout_plan(db, settings["node"]["batchSize"], online_node_ids(db, request.app.state.config)))
     domain_rows = db.query_all("SELECT * FROM domains ORDER BY domain")
     node_rows = db.query_all("SELECT * FROM nodes ORDER BY name")
-    jobs_failed = db.query_one("SELECT COUNT(*) AS count FROM jobs WHERE status = 'failed'")
+    # Only failures nothing has fixed since: a later success for the same target clears it.
+    jobs_failed = db.query_one("""
+        SELECT COUNT(*) AS count FROM jobs f
+        WHERE f.status = 'failed' AND NOT EXISTS (
+            SELECT 1 FROM jobs s WHERE s.type = f.type AND s.target_id = f.target_id
+              AND s.status = 'success' AND s.created_at > f.created_at)""")
     domains = [public_domain(row) for row in domain_rows]
     nodes = [public_node(db, row, request.app.state.config) for row in node_rows]
     return {
@@ -63,22 +77,38 @@ async def overview(request: Request, db: Database = Depends(get_db), event_hub: 
             "expiringSoon": sum(1 for domain in domains if (domain["daysRemaining"] is not None and domain["daysRemaining"] <= 7)),
             "failedJobs": int(jobs_failed["count"]) if jobs_failed else 0,
         },
+        "rollouts": plans,
         "certificates": domains,
         "nodes": nodes,
         "recentEvents": event_hub.recent(20),
         "automation": {
             "checkIntervalSeconds": 30,
-            "renewDays": _settings(db)["acme"]["defaultRenewDays"],
+            "renewDays": settings["acme"]["defaultRenewDays"],
             "lastCheckAt": getattr(request.app.state, "scheduler_last_check", None),
-            "pendingDeployments": db.query_one("SELECT COUNT(*) AS count FROM node_assignments WHERE status IN ('pending', 'error')")["count"],
+            "pendingDeployments": sum(plan["total"] - plan["completed"] for plan in plans),
         },
     }
 
 
+@router.get("/audit")
+async def audit_log(before: int | None = None, db: Database = Depends(get_db)) -> list[dict[str, Any]]:
+    return db.query_all(
+        """SELECT id, actor, method, operation, target, status, created_at AS createdAt
+           FROM admin_audit WHERE (? IS NULL OR id < ?) ORDER BY id DESC LIMIT 51""",
+        (before, before),
+    )
+
+
 @router.get("/events/stream")
-async def event_stream(event_hub: EventHub = Depends(get_event_hub)) -> StreamingResponse:
+async def event_stream(
+    event_hub: EventHub = Depends(get_event_hub),
+    db: Database = Depends(get_db),
+    admin: dict[str, Any] = Depends(require_admin),
+) -> StreamingResponse:
     async def generator():
         async for event in event_hub.stream():
+            if not admin_session_current(db, admin):
+                break
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             await asyncio.sleep(0)
 
@@ -144,8 +174,48 @@ async def patch_domain(domain_id: str, payload: DomainPatch, db: Database = Depe
 
 
 @router.delete("/domains/{domain_id}")
-async def delete_domain(domain_id: str, db: Database = Depends(get_db)) -> dict[str, bool]:
-    db.execute("DELETE FROM domains WHERE id = ?", (domain_id,))
+async def delete_domain(
+    domain_id: str, db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub),
+) -> dict[str, bool]:
+    now = iso_now()
+    queued = []
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT domain, dns_channel_id FROM domains WHERE id = ?", (domain_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail={"error": "Domain not found"})
+        busy = conn.execute(
+            f"SELECT 1 FROM jobs WHERE {RUNNING_ACME_JOBS} "
+            "AND (target_id IN (?, 'bulk') OR (type = 'test_dns' AND target_id = ?)) LIMIT 1",
+            (domain_id, row["dns_channel_id"]),
+        ).fetchone()
+        if busy:
+            raise HTTPException(status_code=409, detail={"error": "A certificate operation is running for this domain"})
+        try:
+            domain = validate_domain(row["domain"])
+        except ValueError:
+            # Legacy invalid names must never enter a node filesystem command.
+            domain = None
+        if domain:
+            for node in conn.execute(
+                "SELECT n.id, n.name FROM nodes n JOIN node_assignments a ON a.node_id = n.id WHERE a.domain_id = ?",
+                (domain_id,),
+            ).fetchall():
+                job_id = insert_running_job(conn, "delete", node["id"], node["name"],
+                                            f"[INFO] Queued removal of {domain} after deleting the domain.\n")
+                command = {"domainIds": [domain_id], "domainNames": [domain], "removedDomain": True}
+                conn.execute(
+                    """
+                    INSERT INTO node_commands (id, node_id, job_id, type, payload_json, status, created_at, updated_at)
+                    VALUES (?, ?, ?, 'delete_domains', ?, 'pending', ?, ?)
+                    """,
+                    (f"cmd_{uuid4().hex}", node["id"], job_id, dumps(command), now, now),
+                )
+                queued.append((job_id, node["id"]))
+        conn.execute("DELETE FROM domains WHERE id = ?", (domain_id,))
+    for job_id, node_id in queued:
+        event_hub.publish("job_started", "info", f"Queued certificate cleanup for {domain}",
+                          {"jobId": job_id, "nodeId": node_id, "type": "delete"})
     return {"success": True}
 
 
@@ -162,8 +232,7 @@ async def run_domain_action(
     row = db.query_one("SELECT * FROM domains WHERE id = ?", (domain_id,))
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "Domain not found"})
-    _ensure_acme_idle(db)
-    job = create_job(db, event_hub, action, domain_id, row["domain"])
+    job = _create_acme_job(db, event_hub, action, domain_id, row["domain"], required_domains=[domain_id])
     append_log(db, job["id"], f"[INFO] Requested {action} for {row['domain']}")
     bundle = None
     try:
@@ -222,8 +291,7 @@ async def run_bulk_domain_action(
         if len(domain_names) > 3
         else ", ".join(domain_names)
     )
-    _ensure_acme_idle(db)
-    job = create_job(db, event_hub, payload.action, "bulk", target_name)
+    job = _create_acme_job(db, event_hub, payload.action, "bulk", target_name, required_domains=unique_ids)
     append_log(db, job["id"], f"[INFO] Requested bulk {payload.action} for {len(domain_names)} domains.")
     append_log(db, job["id"], f"[INFO] Domains: {', '.join(domain_names)}")
 
@@ -299,8 +367,28 @@ async def list_dns_channels(db: Database = Depends(get_db)) -> list[dict[str, An
     return [public_dns_channel(row) for row in rows]
 
 
+_DNS_REQUIRED_FIELDS = {
+    "dns_cf": (("CF_Token",), ("CF_Key", "CF_Email")),
+    "dns_ali": (("Ali_Key", "Ali_Secret"),),
+    "dns_tencent": (("Tencent_SecretId", "Tencent_SecretKey"),),
+    "dns_dp": (("DP_Id", "DP_Key"),),
+    "dns_huaweicloud": (("HUAWEICLOUD_USERNAME", "HUAWEICLOUD_PASSWORD", "HUAWEICLOUD_DOMAIN_NAME"),),
+    "dns_gd": (("GD_Key", "GD_Secret"),),
+}
+
+
+def _require_dns_credentials(provider: str, credentials: dict[str, str]) -> None:
+    alternatives = _DNS_REQUIRED_FIELDS.get(provider)
+    if credentials and (alternatives is None or any(all(key in credentials for key in keys) for keys in alternatives)):
+        return
+    requirements = " or ".join(" + ".join(keys) for keys in alternatives) if alternatives else "plugin credentials"
+    raise HTTPException(status_code=400, detail={"error": f"{provider} requires {requirements}"})
+
+
 @router.post("/dns-channels")
 async def create_dns_channel(payload: DnsChannelCreate, db: Database = Depends(get_db)) -> dict[str, Any]:
+    credentials = {key: value for key, value in payload.credentials.items() if value.strip() and value != "***"}
+    _require_dns_credentials(payload.provider, credentials)
     now = iso_now()
     channel_id = f"c_{uuid4().hex}"
     db.execute(
@@ -308,7 +396,7 @@ async def create_dns_channel(payload: DnsChannelCreate, db: Database = Depends(g
         INSERT INTO dns_channels (id, name, provider, credentials_json, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (channel_id, payload.name, payload.provider, dumps(payload.credentials), now, now),
+        (channel_id, payload.name, payload.provider, dumps(credentials), now, now),
     )
     return _require_dns_channel(db, channel_id)
 
@@ -326,12 +414,14 @@ async def patch_dns_channel(channel_id: str, payload: DnsChannelPatch, db: Datab
     if payload.provider is not None:
         updates.append("provider = ?")
         params.append(payload.provider)
-    if payload.credentials is not None:
-        current = loads_object(row.get("credentials_json"))
-        merged = current if payload.provider is None or payload.provider == row["provider"] else {}
-        for key, value in payload.credentials.items():
-            if value and value != "***":
+    provider_changed = payload.provider is not None and payload.provider != row["provider"]
+    if payload.credentials is not None or provider_changed:
+        merged = {} if provider_changed else loads_object(row.get("credentials_json"))
+        for key, value in (payload.credentials or {}).items():
+            if value.strip() and value != "***":
                 merged[key] = value
+        if provider_changed:
+            _require_dns_credentials(payload.provider, merged)
         updates.append("credentials_json = ?")
         params.append(dumps(merged))
     if updates:
@@ -361,8 +451,7 @@ async def test_dns_channel(
     channel = db.query_one("SELECT * FROM dns_channels WHERE id = ?", (channel_id,))
     if channel is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "DNS channel not found"})
-    _ensure_acme_idle(db)
-    job = create_job(db, event_hub, "test_dns", channel_id, channel["name"])
+    job = _create_acme_job(db, event_hub, "test_dns", channel_id, channel["name"])
     try:
         append_log(db, job["id"], f"[INFO] Running live DNS challenge test for channel {channel['name']}")
         await test_dns_channel_live(
@@ -463,8 +552,19 @@ async def patch_node(node_id: str, payload: NodePatch, request: Request, db: Dat
 
 
 @router.delete("/nodes/{node_id}")
-async def delete_node(node_id: str, db: Database = Depends(get_db)) -> dict[str, bool]:
-    db.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+async def delete_node(
+    node_id: str, db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub),
+) -> dict[str, bool]:
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,)).rowcount:
+            raise HTTPException(status_code=404, detail={"error": "Node not found"})
+        jobs = conn.execute(
+            "SELECT id FROM jobs WHERE target_id = ? AND type IN ('deploy', 'delete', 'upgrade') AND status = 'running'",
+            (node_id,),
+        ).fetchall()
+    for job in jobs:
+        finish_job(db, event_hub, job["id"], "failed", "Node was deleted")
     return {"success": True}
 
 
@@ -526,6 +626,14 @@ async def deploy_node_domains(
     return _queue_node_command(db, event_hub, node_id, "sync_domains", payload.domainIds)
 
 
+@router.post("/nodes/{node_id}/rollback")
+async def rollback_node_certificate(
+    node_id: str, payload: RollbackRequest,
+    db: Database = Depends(get_db), event_hub: EventHub = Depends(get_event_hub),
+) -> dict[str, Any]:
+    return _queue_node_command(db, event_hub, node_id, "rollback", [payload.domainId], rollback=payload.sha256)
+
+
 @router.post("/nodes/{node_id}/delete-certs")
 async def delete_node_domain_certs(
     node_id: str,
@@ -539,10 +647,11 @@ async def delete_node_domain_certs(
 @router.post("/nodes/{node_id}/upgrade-agent")
 async def upgrade_node_agent(
     node_id: str,
+    request: Request,
     db: Database = Depends(get_db),
     event_hub: EventHub = Depends(get_event_hub),
 ) -> dict[str, Any]:
-    return _queue_node_upgrade(db, event_hub, node_id)
+    return _queue_node_upgrade(db, event_hub, node_id, request.app.state.config)
 
 
 @router.get("/jobs")
@@ -580,6 +689,12 @@ async def patch_settings(payload: SettingsPayload, db: Database = Depends(get_db
         (dumps(payload.model_dump()), now),
     )
     return _settings(db)
+
+
+@router.get("/backup/status")
+async def snapshot_status(request: Request, db: Database = Depends(get_db)) -> dict[str, Any]:
+    from ..recovery import status as backup_status
+    return backup_status(request.app.state.config, db)
 
 
 @router.get("/backup")
@@ -639,6 +754,8 @@ async def download_backup(db: Database = Depends(get_db)) -> Response:
                 "domainId": row["domain_id"],
                 "desiredSha256": row.get("desired_sha256"),
                 "deployedSha256": row.get("deployed_sha256"),
+                "rollbackSha256": row.get("rollback_sha256"),
+                "pausedRelease": row.get("paused_release"),
                 "status": row.get("status") or "pending",
                 "lastDeployAt": row.get("last_deploy_at"),
                 "expiresAt": row.get("expires_at"),
@@ -745,8 +862,8 @@ async def restore_backup(
             conn.executemany(
                 """
                 INSERT INTO node_assignments
-                    (id, node_id, domain_id, desired_sha256, deployed_sha256, status, last_deploy_at, expires_at, last_error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, node_id, domain_id, desired_sha256, deployed_sha256, rollback_sha256, paused_release, status, last_deploy_at, expires_at, last_error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -755,6 +872,8 @@ async def restore_backup(
                         item.domainId,
                         item.desiredSha256,
                         item.deployedSha256,
+                        item.rollbackSha256,
+                        item.pausedRelease,
                         item.status,
                         item.lastDeployAt,
                         item.expiresAt,
@@ -914,6 +1033,7 @@ def _queue_node_command(
     node_id: str,
     command_type: str,
     requested_domain_ids: list[str],
+    *, rollback: str | None = None, automatic: bool = False,
 ) -> dict[str, Any]:
     node_row = db.query_one("SELECT * FROM nodes WHERE id = ?", (node_id,))
     if node_row is None:
@@ -950,46 +1070,52 @@ def _queue_node_command(
         summary = "deploy certificates"
 
     target_name = node_row["name"] if command_type == "sync_all" else f"{node_row['name']} ({len(domain_names)} domain{'s' if len(domain_names) != 1 else ''})"
-    job = create_job(db, event_hub, job_type, node_id, target_name)
-    append_log(db, job["id"], f"[INFO] Requested to {summary} on node {node_row['name']}.")
-    append_log(db, job["id"], f"[INFO] Domains: {', '.join(domain_names)}")
-    append_log(db, job["id"], "[INFO] Command queued for the node agent poller.")
-
-    db.execute(
-        """
-        INSERT INTO node_commands
-            (id, node_id, job_id, type, payload_json, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
-        """,
-        (
-            f"cmd_{uuid4().hex}",
-            node_id,
-            job["id"],
-            command_type,
-            dumps(
-                {
-                    "jobId": job["id"],
-                    "requestedAt": now,
-                    "source": "web",
-                    "domainIds": domain_ids,
-                    "domainNames": domain_names,
-                }
-            ),
-            now,
-            now,
-        ),
-    )
+    if rollback:
+        summary = f"restore local backup {rollback}"
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        pending = conn.execute("SELECT type FROM node_commands WHERE node_id=? AND status='pending'", (node_id,)).fetchall()
+        if pending and (rollback or automatic or any(row["type"] == "rollback" for row in pending)):
+            raise HTTPException(409, detail={"error": "Wait for pending node commands to finish"})
+        if rollback:
+            row = conn.execute("SELECT backups_json FROM node_assignments WHERE node_id=? AND domain_id=?",
+                               (node_id, domain_ids[0])).fetchone()
+            if not row or rollback not in json.loads(row["backups_json"] or "[]"):
+                raise HTTPException(409, detail={"error": "Backup no longer available. Refresh node details."})
+        command_id = f"cmd_{uuid4().hex}"
+        for domain_id in domain_ids:
+            if automatic:
+                if conn.execute("SELECT 1 FROM node_assignments WHERE node_id=? AND domain_id=? AND rollback_sha256 IS NOT NULL",
+                                (node_id, domain_id)).fetchone():
+                    raise HTTPException(409, detail={"error": "Automatic deployment paused"})
+            else:
+                conn.execute("""UPDATE node_assignments SET rollback_sha256=?,
+                                paused_release=CASE WHEN ? IS NULL THEN NULL ELSE desired_sha256 END
+                                WHERE node_id=? AND domain_id=?""", (rollback, rollback, node_id, domain_id))
+            conn.execute("UPDATE node_assignments SET deploy_command_id=? WHERE node_id=? AND domain_id=?",
+                         (command_id if command_type in ("sync_all", "sync_domains") else None, node_id, domain_id))
+        job_id = insert_running_job(conn, job_type, node_id, target_name,
+                                    f"[INFO] Requested to {summary} on {node_row['name']}: {', '.join(domain_names)}\n")
+        payload = {"jobId": job_id, "requestedAt": now, "source": "scheduler" if automatic else "web",
+                   "domainIds": domain_ids, "domainNames": domain_names}
+        if rollback:
+            payload["rollbackSha256"] = rollback
+        conn.execute(
+            """INSERT INTO node_commands (id, node_id, job_id, type, payload_json, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (command_id, node_id, job_id, command_type, dumps(payload), now, now),
+        )
 
     event_hub.publish(
         "job_started",
         "info",
         f"Node command queued for {node_row['name']}",
-        {"nodeId": node_id, "jobId": job["id"], "commandType": command_type, "domainIds": domain_ids},
+        {"nodeId": node_id, "jobId": job_id, "commandType": command_type, "domainIds": domain_ids},
     )
-    return get_job(db, job["id"])
+    return get_job(db, job_id)
 
 
-def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str) -> dict[str, Any]:
+def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str, config: AppConfig) -> dict[str, Any]:
     node_row = db.query_one("SELECT * FROM nodes WHERE id = ?", (node_id,))
     if node_row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"error": "Node not found"})
@@ -1008,6 +1134,14 @@ def _queue_node_upgrade(db: Database, event_hub: EventHub, node_id: str) -> dict
             status_code=status.HTTP_409_CONFLICT,
             detail={"error": "This node agent is too old for one-click upgrades and requires one manual bootstrap update."},
         )
+
+    if node_row.get("agent_has_upgrade_key") == 0:
+        raise HTTPException(status_code=409, detail={"error": "Node has no pinned upgrade signing key. Run the manual update first."})
+
+    try:
+        build_agent_bundle(config.runtime_config_dir / "agent-signing")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
 
     pending = db.query_one(
         "SELECT id FROM node_commands WHERE node_id = ? AND type = 'upgrade_agent' AND status = 'pending' LIMIT 1",
@@ -1096,6 +1230,12 @@ def _node_detail(db: Database, event_hub: EventHub, node_id: str, config: AppCon
     return node
 
 
-def _ensure_acme_idle(db: Database) -> None:
-    if db.query_one("SELECT id FROM jobs WHERE status = 'running' AND type IN ('issue', 'renew', 'sync', 'test_dns') LIMIT 1"):
-        raise HTTPException(status_code=409, detail={"error": "A certificate operation is already running. Please wait for it to finish."})
+def _create_acme_job(
+    db: Database, hub: EventHub, kind: str, target_id: str, target_name: str, *, required_domains: list[str] | None = None,
+) -> dict[str, Any]:
+    try:
+        return create_job(db, hub, kind, target_id, target_name, required_domains=required_domains or ())
+    except AcmeBusyError as exc:
+        raise HTTPException(status_code=409, detail={"error": "A certificate operation is already running. Please wait for it to finish."}) from exc
+    except JobDomainMissingError as exc:
+        raise HTTPException(status_code=404, detail={"error": f"Domain not found: {exc}"}) from exc

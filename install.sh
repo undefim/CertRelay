@@ -26,10 +26,46 @@ if [[ ${EUID} -ne 0 ]]; then
     exit 1
 fi
 
+if [[ "${ACTION}" == "--configure-service" ]]; then
+    /usr/local/bin/cert-node-agent.sh --configure-service
+    systemctl daemon-reload
+    exit
+fi
+
 # 兼容旧的单参数用法 (bash install.sh master|node)
 if [[ "${ACTION}" == "master" || "${ACTION}" == "node" ]]; then
     ROLE="${ACTION}"; ACTION="install"
+    shift
+elif [[ $# -ge 2 ]]; then
+    shift 2
 fi
+
+AGENT_PUBLIC_KEY_FILE=""
+ROTATE_PUBKEY=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --agent-public-key) AGENT_PUBLIC_KEY_FILE="${2:?missing public-key path}"; shift 2 ;;
+        --rotate-pubkey) ROTATE_PUBKEY=1; shift ;;
+        *) error "未知参数: $1"; exit 1 ;;
+    esac
+done
+if [[ -n "${AGENT_PUBLIC_KEY_FILE}" || "${ROTATE_PUBKEY}" == 1 ]]; then
+    if [[ "${ROLE}" != "node" || "${ACTION}" == "uninstall" || -z "${AGENT_PUBLIC_KEY_FILE}" ]]; then
+        error "仅在安装或更新节点时可用 --agent-public-key <path> [--rotate-pubkey]"
+        exit 1
+    fi
+fi
+
+install_upgrade_public_key() {
+    local key_file="${AGENT_PUBLIC_KEY_FILE:-${SCRIPT_DIR}/config/agent-signing/public.pem}"
+    if [[ -n "${AGENT_PUBLIC_KEY_FILE}" || -f "${key_file}" ]]; then
+        local key_args=(--install-public-key "${key_file}")
+        [[ "${ROTATE_PUBKEY}" == 0 ]] || key_args+=(--rotate-pubkey)
+        bash "${SCRIPT_DIR}/cert-node-agent.sh" "${key_args[@]}"
+    elif [[ ! -s /etc/ssl-sync-agent.pub ]]; then
+        warn "尚未安装节点升级验签公钥。可用 --agent-public-key <path> 安装已核对的公钥。"
+    fi
+}
 
 # ── 交互式菜单（无参数时显示）────────────────────────────────────────────────
 if [[ -z "${ACTION}" ]]; then
@@ -73,7 +109,7 @@ info "==== ${ACTION^^} 角色: ${ROLE} ===="
 if [[ "${ACTION}" == "install" ]]; then
     info "检查并安装依赖 (curl, openssl, python3)..."
     apt-get update -qq
-    apt-get install -y -qq curl openssl python3
+    apt-get install -y -qq curl openssl python3 util-linux
 fi
 
 # ── Master 安装 ───────────────────────────────────────────────────────────────
@@ -107,6 +143,7 @@ install_master() {
 
 # ── Node 安装 ─────────────────────────────────────────────────────────────────
 install_node() {
+    install_upgrade_public_key
     # 脚本
     install -m 750 "${SCRIPT_DIR}/cert-node-agent.sh" /usr/local/bin/cert-node-agent.sh
     info "脚本已安装: /usr/local/bin/cert-node-agent.sh"
@@ -121,17 +158,8 @@ install_node() {
     install -m 600 "${SCRIPT_DIR}/etc_default_cert-node.conf" /etc/default/cert-node
     warn "请编辑配置文件填写真实凭证: /etc/default/cert-node"
 
-    # 从已安装的配置中读取 CERT_BASE_DIR 并自动创建（去除末尾斜杠）
-    local cert_base
-    cert_base="$(bash -c 'source /etc/default/cert-node 2>/dev/null; printf "%s" "${CERT_BASE_DIR:-/etc/ssl/certs/acme}"')"
-    cert_base="${cert_base%/}"
-    mkdir -p "${cert_base}"
-    chmod 700 "${cert_base}"
-    info "证书目录: ${cert_base} (700)"
-
-    # 日志文件
-    install -m 640 /dev/null /var/log/cert-node-pull.log
-    info "日志文件: /var/log/cert-node-pull.log"
+    (umask 027; : >> /var/log/cert-node-pull.log)
+    /usr/local/bin/cert-node-agent.sh --configure-service
 
     # Systemd units
     install -m 644 "${SCRIPT_DIR}/cert-puller.service" /etc/systemd/system/cert-puller.service
@@ -165,11 +193,11 @@ update_config_master() {
 }
 
 update_config_node() {
+    install_upgrade_public_key
     install -m 750 "${SCRIPT_DIR}/cert-node-agent.sh" /usr/local/bin/cert-node-agent.sh
     install -m 750 "${SCRIPT_DIR}/cert-node-pull.sh" /usr/local/bin/cert-node-pull.sh
     install -m 644 "${SCRIPT_DIR}/cert-puller.service" /etc/systemd/system/cert-puller.service
     install -m 644 "${SCRIPT_DIR}/cert-puller.timer" /etc/systemd/system/cert-puller.timer
-    systemctl daemon-reload
 
     if [[ -f /etc/default/cert-node ]]; then
         cp /etc/default/cert-node "/etc/default/cert-node.bak.$(date '+%Y%m%d_%H%M%S')"
@@ -179,14 +207,9 @@ update_config_node() {
         warn "未检测到 Node 配置，已写入模板: /etc/default/cert-node"
     fi
     
-    # 重新读取配置并确认目录
-    local cert_base
-    cert_base="$(bash -c 'source /etc/default/cert-node 2>/dev/null; printf "%s" "${CERT_BASE_DIR:-/etc/ssl/certs/acme}"')"
-    cert_base="${cert_base%/}"
-    mkdir -p "${cert_base}"
-    chmod 700 "${cert_base}"
+    /usr/local/bin/cert-node-agent.sh --configure-service
+    systemctl daemon-reload
     info "✅ Node 脚本与服务定义已更新"
-    info "证书目录: ${cert_base} (700)"
     warn "如需检查配置，请查看: /etc/default/cert-node"
     
     # 可选：如果服务运行中，可以提示重启
@@ -240,6 +263,8 @@ uninstall_node() {
             info "已移除: /etc/systemd/system/${unit}"
         fi
     done
+    rm -f /etc/systemd/system/cert-puller.service.d/10-config-paths.conf
+    rmdir /etc/systemd/system/cert-puller.service.d 2>/dev/null || true
     systemctl daemon-reload
 
     # 脚本

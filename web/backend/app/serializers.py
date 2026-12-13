@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from typing import Any
 
 from .agent_release import agent_update_available, latest_agent_version, supports_self_update
@@ -71,6 +73,7 @@ def public_node(
         "latestAgentVersion": latest_version,
         "updateAvailable": bool(agent_version and agent_update_available(agent_version)),
         "supportsSelfUpdate": supports_self_update(agent_version),
+        "hasUpgradeKey": None if row.get("agent_has_upgrade_key") is None else bool(row["agent_has_upgrade_key"]),
         "certDir": row.get("cert_dir") or "/etc/nginx/ssl",
         "assignedDomainsCount": int(count_row["count"]) if count_row else 0,
         "lastError": row.get("last_error"),
@@ -85,6 +88,10 @@ def public_assignment(row: dict[str, Any]) -> dict[str, Any]:
         "domainName": row.get("domain"),
         "desiredSha256": row.get("desired_sha256"),
         "deployedSha256": row.get("deployed_sha256"),
+        "rollbackSha256": row.get("rollback_sha256"),
+        "backupSha256": json.loads(row.get("backups_json") or "[]"),
+        "tlsVerified": bool(row["tls_verified"]) if row.get("tls_verified") is not None else None,
+        "tlsCheckedAt": row.get("tls_checked_at"),
         "status": row.get("status") or "pending",
         "lastDeployAt": row.get("last_deploy_at"),
         "expiresAt": row.get("expires_at"),

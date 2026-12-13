@@ -6,14 +6,11 @@ Documentation=man:systemd.timer(5)
 # 系统启动后 1 分钟执行一次（确保网络就绪）
 OnBootSec=1min
 
-# 此后每 2 分钟执行一次，保证 Run Now 能较快落地
-OnUnitActiveSec=2min
+# 每次任务结束后等待 2 分钟，长时间运行后也会继续调度。
+OnUnitInactiveSec=2min
 
 # 轻微抖动，避免多节点同时命中 Master
 RandomizedDelaySec=30s
-
-# 若错过执行窗口（如机器关机），下次启动时补执行
-Persistent=true
 
 Unit=cert-puller.service
 

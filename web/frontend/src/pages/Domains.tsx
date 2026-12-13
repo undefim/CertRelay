@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import type { Domain, DnsChannel } from "../types/api";
 import { Button } from "../components/ui/button";
@@ -47,8 +48,17 @@ export function Domains() {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [params, setParams] = useSearchParams();
+  const searchTerm = params.get("q") ?? "";
+  const statusFilter = params.get("status") ?? "all";
+  const updateFilter = (key: string, value: string) => {
+    const next = new URLSearchParams(params);
+    if (!value || (key === "status" && value === "all")) next.delete(key);
+    else next.set(key, value);
+    setParams(next, { replace: true });
+  };
+  const setSearchTerm = (value: string) => updateFilter("q", value);
+  const setStatusFilter = (value: string) => updateFilter("status", value);
   const [channelFilter, setChannelFilter] = useState("all");
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -104,8 +114,10 @@ export function Domains() {
 
   const actionMutation = useMutation({
     mutationFn: ({ id, action }: { id: string, action: 'issue' | 'renew' | 'sync' }) => api.post(`/admin/domains/${id}/${action}`),
+    onSettled: () => {
+      for (const key of ["domains", "overview", "jobs"]) queryClient.invalidateQueries({ queryKey: [key] });
+    },
     onSuccess: (_, { action }) => {
-      queryClient.invalidateQueries({ queryKey: ['jobs'] });
       toast.success(t("domains.startedAction", { action: jobTypeLabel(action) }));
     },
     onError: (err: unknown) => toast.error((err as Error).message || t("domains.actionFailed"))
@@ -114,28 +126,22 @@ export function Domains() {
   const bulkActionMutation = useMutation({
     mutationFn: async ({ ids, action }: { ids: string[]; action: 'issue' | 'renew' | 'sync' | 'enable' | 'disable' | 'delete' }) => {
       if (action === 'issue' || action === 'renew' || action === 'sync') {
-        await api.post('/admin/domains/bulk-action', { ids, action });
-        return;
+        const job = await api.post<{ status: string; error?: string }>('/admin/domains/bulk-action', { ids, action });
+        if (job.status === 'failed') throw new Error(job.error || t("domains.bulkActionFailed"));
+        return { succeeded: ids, failed: 0 };
       }
-      for (const id of ids) {
-        if (action === 'enable' || action === 'disable') {
-          await api.patch(`/admin/domains/${id}`, { enabled: action === 'enable' });
-          continue;
-        }
-        if (action === 'delete') {
-          await api.delete(`/admin/domains/${id}`);
-          continue;
-        }
-        await api.post(`/admin/domains/${id}/${action}`);
-      }
+      const results = await Promise.allSettled(ids.map((id) => action === 'delete'
+        ? api.delete(`/admin/domains/${id}`)
+        : api.patch(`/admin/domains/${id}`, { enabled: action === 'enable' })));
+      const succeeded = ids.filter((_, index) => results[index].status === 'fulfilled');
+      return { succeeded, failed: ids.length - succeeded.length };
     },
-    onSuccess: (_, { action, ids }) => {
-      queryClient.invalidateQueries({ queryKey: ['domains'] });
-      queryClient.invalidateQueries({ queryKey: ['overview'] });
-      queryClient.invalidateQueries({ queryKey: ['jobs'] });
-      setSelectedIds([]);
+    onSuccess: ({ succeeded, failed }, { action, ids }) => {
+      setSelectedIds((current) => current.filter((id) => !succeeded.includes(id)));
       setBulkDeleteOpen(false);
-      if (action === 'enable' || action === 'disable') {
+      if (failed) {
+        toast.error(t("domains.bulkResult", { succeeded: succeeded.length, failed }));
+      } else if (action === 'enable' || action === 'disable') {
         toast.success(t("domains.bulkStatusUpdated", { count: ids.length }));
       } else if (action === 'delete') {
         toast.success(t("domains.bulkDeleted", { count: ids.length }));
@@ -143,19 +149,17 @@ export function Domains() {
         toast.success(t("domains.bulkStartedAction", { count: ids.length, action: jobTypeLabel(action) }));
       }
     },
-    onError: (err: unknown, { action }) => {
-      if (action === 'delete') {
-        toast.error((err as Error).message || t("domains.bulkDeleteFailed"));
-      } else {
-        toast.error((err as Error).message || t("domains.bulkActionFailed"));
-      }
-    }
+    onError: (err: unknown) => toast.error((err as Error).message || t("domains.bulkActionFailed")),
+    onSettled: async () => {
+      await Promise.all(['domains', 'overview', 'jobs'].map((key) => queryClient.invalidateQueries({ queryKey: [key] })));
+    },
   });
 
   const filteredDomains = useMemo(() => {
     return domains.filter((domain) => {
       const matchesStatus = (() => {
         if (statusFilter === "all") return true;
+        if (statusFilter === "due") return domain.daysRemaining !== null && domain.daysRemaining <= 7;
         if (statusFilter === "healthy") return domain.enabled && domain.status === "active";
         if (statusFilter === "attention") return !domain.enabled || domain.status !== "active";
         if (statusFilter === "disabled") return !domain.enabled;
@@ -173,6 +177,7 @@ export function Domains() {
     switch (statusFilter) {
       case "all":
         return t("domains.filterAllStatuses");
+      case "due": return t("ui.due");
       case "healthy":
         return t("domains.filterHealthy");
       case "attention":
@@ -278,7 +283,7 @@ export function Domains() {
     );
   };
 
-  const bulkPending = bulkActionMutation.isPending;
+  const bulkPending = bulkActionMutation.isPending || actionMutation.isPending;
 
   return (
     <Page
@@ -309,6 +314,7 @@ export function Domains() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t("domains.filterAllStatuses")}</SelectItem>
+            <SelectItem value="due">{t("ui.due")}</SelectItem>
             <SelectItem value="healthy">{t("domains.filterHealthy")}</SelectItem>
             <SelectItem value="attention">{t("domains.filterAttention")}</SelectItem>
             <SelectItem value="active">{t("status.active")}</SelectItem>
@@ -332,6 +338,11 @@ export function Domains() {
           </SelectContent>
         </Select>
         <p className="text-sm text-muted-foreground sm:ml-auto">
+          {(searchTerm || statusFilter !== "all" || channelFilter !== "all") && (
+            <button className="mr-3 text-primary hover:underline" onClick={() => {setParams({}, {replace:true}); setChannelFilter("all"); setSelectedIds([]);}}>
+              {t("ui.clearFilters")}
+            </button>
+          )}
           {t("domains.filteredCount", { filtered: filteredDomains.length, total: domains.length })}
         </p>
       </div>
@@ -369,7 +380,7 @@ export function Domains() {
           </div>
         ) : null}
         <CardContent className="p-0">
-          <Table className="min-w-[920px]">
+          <Table className="responsive-list list-domains min-w-[920px]">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[44px]">
@@ -382,6 +393,7 @@ export function Domains() {
                     disabled={filteredDomains.length === 0}
                     className="block size-4"
                   />
+                  <span className="mobile-select">{t("ui.select")}</span>
                 </TableHead>
                 <TableHead>{t("table.domain")}</TableHead>
                 <TableHead>{t("table.status")}</TableHead>
@@ -434,7 +446,14 @@ export function Domains() {
                         className="block size-4"
                       />
                     </TableCell>
-                    <TableCell className={cn("font-medium", !d.enabled && "text-muted-foreground")}>{d.domain}</TableCell>
+                    <TableCell className={cn("font-medium", !d.enabled && "text-muted-foreground")}>
+                      {d.domain}
+                      {actionMutation.isPending && actionMutation.variables.id === d.id &&
+                        <div role="status" className="mt-1 flex items-center gap-1 text-xs text-primary">
+                          <RefreshCw size={12} className="animate-spin" />
+                          {t("ui.running",{ action: jobTypeLabel(actionMutation.variables.action) })}
+                        </div>}
+                    </TableCell>
                     <TableCell>
                       {!d.enabled
                         ? <StatusBadge status="disabled">{t("common.disabled")}</StatusBadge>
@@ -458,16 +477,16 @@ export function Domains() {
                         </div>
                       ) : <span className="text-muted-foreground">-</span>}
                     </TableCell>
-                    <TableCell className="text-muted-foreground">
+                    <TableCell data-field={t("table.dnsChannel")} className="text-muted-foreground">
                       {channels.find(c => c.id === d.dnsChannelId)?.name || d.dnsChannelId}
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-field="SHA256">
                       {renderSha(d.certSha256)}
                     </TableCell>
-                    <TableCell className="text-muted-foreground">
+                    <TableCell data-field={t("domains.lastIssue")} className="text-muted-foreground">
                       {d.lastIssuedAt ? formatRelative(d.lastIssuedAt) : t("common.never")}
                     </TableCell>
-                    <TableCell className="text-muted-foreground">
+                    <TableCell data-field={t("domains.lastSync")} className="text-muted-foreground">
                       {d.lastSyncAt ? formatRelative(d.lastSyncAt) : t("common.never")}
                     </TableCell>
                     <TableCell>
@@ -477,13 +496,13 @@ export function Domains() {
                           <MoreHorizontal />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-44">
-                          <DropdownMenuItem onClick={() => actionMutation.mutate({ id: d.id, action: 'issue' })}>
+                          <DropdownMenuItem disabled={bulkPending} onClick={() => actionMutation.mutate({ id: d.id, action: 'issue' })}>
                             <Play className="size-4" /> {t("domains.issue")}
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => actionMutation.mutate({ id: d.id, action: 'renew' })}>
+                          <DropdownMenuItem disabled={bulkPending} onClick={() => actionMutation.mutate({ id: d.id, action: 'renew' })}>
                             <RefreshCw className="size-4" /> {t("domains.renew")}
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => actionMutation.mutate({ id: d.id, action: 'sync' })}>
+                          <DropdownMenuItem disabled={bulkPending} onClick={() => actionMutation.mutate({ id: d.id, action: 'sync' })}>
                             <UploadCloud className="size-4" /> {t("domains.sync")}
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />

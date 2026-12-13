@@ -1,7 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../lib/api";
+import { ApiClientError, api } from "../lib/api";
 import type { NodeDetailResponse, Domain, Settings as SettingsType } from "../types/api";
 import { Button } from "../components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
@@ -13,7 +13,7 @@ import { toast } from "sonner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { useForm, useWatch } from "react-hook-form";
 import { useI18n } from "../components/LocaleProvider";
-import { EmptyState } from "../components/Page";
+import { EmptyState, RefreshWarning } from "../components/Page";
 import { StatusBadge } from "../components/StatusBadge";
 import { Skeleton } from "../components/ui/skeleton";
 import { copyText } from "../lib/clipboard";
@@ -22,6 +22,7 @@ export function NodeDetail() {
   const { id } = useParams();
   const queryClient = useQueryClient();
   const { t, formatRelative, statusLabel } = useI18n();
+  const [rollback, setRollback] = useState<{domainId: string; sha256: string} | null>(null);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeployCodeOpen, setIsDeployCodeOpen] = useState(false);
   const [migrationToken, setMigrationToken] = useState<string | null>(null);
@@ -29,10 +30,11 @@ export function NodeDetail() {
   const [selectedDomainIds, setSelectedDomainIds] = useState<string[]>([]);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
-  const { data: node, isLoading } = useQuery<NodeDetailResponse>({
+  const { data: node, isLoading, isError, isFetching, error, refetch } = useQuery<NodeDetailResponse>({
     queryKey: ['nodes', id],
     queryFn: () => api.get<NodeDetailResponse>(`/admin/nodes/${id}`),
     enabled: !!id,
+    retry: (count, error) => !(error instanceof ApiClientError && error.status === 404) && count < 2,
     refetchInterval: 30000,
   });
 
@@ -86,6 +88,18 @@ export function NodeDetail() {
       );
     },
     onError: (err: unknown) => toast.error((err as Error).message || t("nodeDetail.deployFailed"))
+  });
+
+  const rollbackAssignment = node?.assignments.find(a => a.domainId === rollback?.domainId);
+  const rollbackMutation = useMutation({
+    mutationFn: (selection: NonNullable<typeof rollback>) => api.post(`/admin/nodes/${id}/rollback`, selection),
+    onSuccess: () => {
+      setRollback(null);
+      queryClient.invalidateQueries({ queryKey: ['nodes', id] });
+      queryClient.invalidateQueries({ queryKey: ['jobs'] });
+      toast.success(t("nodeDetail.rollbackQueued"));
+    },
+    onError: (err: Error) => toast.error(err.message),
   });
 
   const deleteCertMutation = useMutation({
@@ -163,13 +177,17 @@ export function NodeDetail() {
       </div>
     );
   }
-  if (!node) {
+  const notFound = !id || (error instanceof ApiClientError && error.status === 404);
+  if (!node || notFound) {
     return (
       <div className="mx-auto w-full max-w-[1360px] px-4 py-5 sm:px-8 sm:py-7">
         <Card>
           <EmptyState
-            title={t("nodeDetail.notFound")}
-            action={<Button variant="outline" render={<Link to="/nodes" />}><ArrowLeft /> {t("nav.nodes")}</Button>}
+            title={t(notFound ? "nodeDetail.notFound" : "nodeDetail.loadFailed")}
+            hint={notFound ? undefined : error?.message}
+            action={notFound
+              ? <Button variant="outline" render={<Link to="/nodes" />}><ArrowLeft /> {t("nav.nodes")}</Button>
+              : <Button variant="outline" onClick={() => void refetch()}>{t("common.retry")}</Button>}
           />
         </Card>
       </div>
@@ -209,24 +227,11 @@ export function NodeDetail() {
   const shellQuote = (value: string) => `'${value.split("'").join(`'"'"'`)}'`;
   const configuredPublicUrl = settings?.node.publicBaseUrl?.trim().replace(/\/+$/, "");
   const publicBaseUrl = configuredPublicUrl || window.location.origin.replace(/\/+$/, "");
-  const manualUpdateCommand = [
-    "sudo bash -c '",
-    "  source /etc/default/cert-node",
-    '  MASTER="${MASTER_URL%/}"',
-    '  curl -fsSL "${MASTER}/api/agent.sh" | bash -s -- \\',
-    '    --token "${NODE_TOKEN}" \\',
-    '    --master-url "${MASTER}" \\',
-    '    --cert-dir "${CERT_BASE_DIR:-/etc/nginx/ssl}" \\',
-    '    --preserve-config',
-    "'",
-  ].join("\n");
+  const canDownloadInstaller = publicBaseUrl.startsWith("https://");
+  const installerDownload = `curl --proto =https --proto-redir =https -fsSL ${shellQuote(`${publicBaseUrl}/api/agent.sh`)} | sudo bash -s --`;
+  const manualUpdateCommand = `${installerDownload} --preserve-config --master-url ${shellQuote(publicBaseUrl)}`;
   const migrationCommand = migrationToken
-    ? [
-        `curl -fsSL ${publicBaseUrl}/api/agent.sh | sudo bash -s -- \\`,
-        `  --token ${shellQuote(migrationToken)} \\`,
-        `  --master-url ${shellQuote(publicBaseUrl)} \\`,
-        `  --cert-dir ${shellQuote(node.certDir)}`,
-      ].join("\n")
+    ? `${manualUpdateCommand} --token ${shellQuote(migrationToken)}`
     : "";
 
   const generateMigrationCode = () => {
@@ -277,6 +282,9 @@ export function NodeDetail() {
         </div>
       </div>
 
+      {isError && <RefreshWarning isFetching={isFetching} onRetry={() => void refetch()} />}
+
+      <NodeDiagnostics node={node} />
       <div className="grid gap-5 md:grid-cols-3">
         <Card className="md:col-span-2">
           <CardHeader>
@@ -298,6 +306,11 @@ export function NodeDetail() {
                   <p>{node.offlineAt ? formatRelative(node.offlineAt) : t("common.never")}</p>
                 </div>
               )}
+              <div className="col-span-2">
+                <p className="text-muted-foreground mb-1">{t("nodeDetail.upgradeKey")}</p>
+                <p>{t(node.hasUpgradeKey === true ? "nodeDetail.upgradeKeyReady"
+                  : node.hasUpgradeKey === false ? "nodeDetail.upgradeKeyMissing" : "nodeDetail.upgradeKeyUnknown")}</p>
+              </div>
               <div className="col-span-2">
                 <p className="text-muted-foreground mb-1">{t("nodeDetail.latestError")}</p>
                 {node.lastError ? (
@@ -375,7 +388,7 @@ export function NodeDetail() {
         </CardHeader>
         <CardContent className="border-t p-0">
           <div className="w-full overflow-x-auto">
-            <Table className="min-w-[820px]">
+            <Table className="responsive-list list-assignment min-w-[820px]">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[52px]">
@@ -387,6 +400,7 @@ export function NodeDetail() {
                     aria-label={t("nodeDetail.selectAllAssignments")}
                     onChange={(event) => toggleSelectAll(event.target.checked)}
                   />
+                  <span className="mobile-select">{t("ui.select")}</span>
                 </TableHead>
                 <TableHead>{t("table.domain")}</TableHead>
                 <TableHead>{t("nodeDetail.desiredSha")}</TableHead>
@@ -419,12 +433,20 @@ export function NodeDetail() {
                       />
                     </TableCell>
                     <TableCell className="font-medium">{a.domainName || a.domainId}</TableCell>
-                    <TableCell>{renderSha(a.desiredSha256)}</TableCell>
-                    <TableCell>{renderSha(a.deployedSha256)}</TableCell>
+                    <TableCell data-field={t("nodeDetail.desiredSha")}>{renderSha(a.desiredSha256)}</TableCell>
+                    <TableCell data-field={t("nodeDetail.deployedSha")}>
+                      {renderSha(a.deployedSha256)}
+                      <div className={a.tlsVerified == null ? "text-xs text-muted-foreground" : a.tlsVerified ? "text-xs text-success" : "text-xs text-destructive"}>
+                        {a.tlsVerified == null ? t("nodeDetail.tlsUnknown") : a.tlsVerified ? t("nodeDetail.tlsOk") : t("nodeDetail.tlsFailed")}
+                        {a.tlsCheckedAt && ` · ${formatRelative(a.tlsCheckedAt)}`}
+                      </div>
+                    </TableCell>
                     <TableCell>
                       <StatusBadge status={a.status}>{statusLabel(a.status)}</StatusBadge>
+                      {a.rollbackSha256 && <p className="mt-1 text-xs text-warning">{t("nodeDetail.paused")}</p>}
+                      {a.lastError && <p className="mt-1 max-w-56 text-xs whitespace-normal break-words text-destructive">{a.lastError}</p>}
                     </TableCell>
-                    <TableCell className="text-muted-foreground text-sm">
+                    <TableCell data-field={t("nodeDetail.lastDeploy")} className="text-muted-foreground text-sm">
                       {a.lastDeployAt ? formatRelative(a.lastDeployAt) : t("common.never")}
                     </TableCell>
                     <TableCell className="text-right">
@@ -435,8 +457,14 @@ export function NodeDetail() {
                           onClick={() => deployAssignmentMutation.mutate([a.domainId])}
                           disabled={deployAssignmentMutation.isPending}
                         >
-                          <Download className="size-4" /> {t("nodeDetail.deploy")}
+                          <Download className="size-4" /> {t(a.rollbackSha256 ? "nodeDetail.resume" : "nodeDetail.deploy")}
                         </Button>
+                        {!!a.backupSha256?.length && (
+                          <Button variant="ghost" size="sm" disabled={rollbackMutation.isPending}
+                            onClick={() => setRollback({ domainId: a.domainId, sha256: a.backupSha256![0] })}>
+                            {t("nodeDetail.rollback")}
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -523,10 +551,16 @@ export function NodeDetail() {
                 <h3 className="font-medium">{t("nodeDetail.manualUpdateTitle")}</h3>
                 <p className="text-sm text-muted-foreground mt-1">{t("nodeDetail.manualUpdateDescription")}</p>
               </div>
-              <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-5 whitespace-pre-wrap break-all">{manualUpdateCommand}</pre>
-              <Button variant="outline" size="sm" onClick={() => copyToClipboard(manualUpdateCommand, t("nodeDetail.commandCopied"))}>
-                <Copy className="size-4" /> {t("nodeDetail.copyCommand")}
-              </Button>
+              {canDownloadInstaller ? (
+                <>
+                  <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-5 whitespace-pre-wrap break-all">{manualUpdateCommand}</pre>
+                  <Button variant="outline" size="sm" onClick={() => copyToClipboard(manualUpdateCommand, t("nodeDetail.commandCopied"))}>
+                    <Copy className="size-4" /> {t("nodeDetail.copyCommand")}
+                  </Button>
+                </>
+              ) : (
+                <Link className="text-sm text-primary underline" to="/settings">{t("nodeDetail.configureHttps")}</Link>
+              )}
             </div>
 
             <div className="rounded-lg border border-destructive/40 p-4 space-y-3">
@@ -543,12 +577,36 @@ export function NodeDetail() {
                   </Button>
                 </>
               ) : (
-                <Button variant="destructive" onClick={generateMigrationCode} disabled={rotateTokenMutation.isPending}>
+                <Button variant="destructive" onClick={generateMigrationCode} disabled={rotateTokenMutation.isPending || !canDownloadInstaller}>
                   {rotateTokenMutation.isPending ? t("nodeDetail.generatingMigrationCode") : t("nodeDetail.generateMigrationCode")}
                 </Button>
               )}
             </div>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!rollback} onOpenChange={(open) => !open && setRollback(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("nodeDetail.rollback")} · {rollbackAssignment?.domainName}</DialogTitle>
+            <DialogDescription>{t("nodeDetail.rollbackHint")}</DialogDescription>
+          </DialogHeader>
+          <fieldset className="grid min-w-0 gap-2">
+            <legend className="mb-2 text-sm font-medium">{t("nodeDetail.backups")}</legend>
+            {rollbackAssignment?.backupSha256?.map(sha256 => (
+              <label key={sha256} className="flex cursor-pointer items-center gap-3 rounded-md border p-3">
+                <input type="radio" name="backup" checked={rollback?.sha256 === sha256}
+                  onChange={() => setRollback({ domainId: rollbackAssignment.domainId, sha256 })} />
+                <code className="break-all text-xs">{sha256}</code>
+              </label>
+            ))}
+          </fieldset>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRollback(null)}>{t("common.cancel")}</Button>
+            <Button disabled={rollbackMutation.isPending || !rollback || !rollbackAssignment?.backupSha256?.includes(rollback.sha256)}
+              onClick={() => rollback && rollbackMutation.mutate(rollback)}>{t("nodeDetail.rollback")}</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -587,5 +645,27 @@ export function NodeDetail() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function NodeDiagnostics({ node }: { node: NodeDetailResponse }) {
+  const { t } = useI18n();
+  const issues = [
+    !node.isOnline && t("ops.heartbeat"),
+    node.hasUpgradeKey === false && t("ops.signing"),
+    ...node.assignments.flatMap(a => {
+      const hint = a.tlsVerified === false ? "ops.tls" : a.status === "error" ? "ops.local"
+        : a.rollbackSha256 ? "ops.resume" : null;
+      return hint ? [`${a.domainName ?? a.domainId} · ${t(hint)}`] : [];
+    }),
+  ].filter(Boolean);
+  if (!issues.length) return null;
+  return (
+    <section className="rounded-xl border border-warning/40 bg-warning/5 px-5 py-4">
+      <h2 className="text-sm font-semibold">{t("ops.diagnostics")}</h2>
+      <ul className="mt-2 list-disc space-y-1 pl-4 text-sm text-muted-foreground">
+        {issues.map(issue => <li className="break-words" key={String(issue)}>{issue}</li>)}
+      </ul>
+    </section>
   );
 }

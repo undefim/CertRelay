@@ -47,20 +47,27 @@ async function requestRaw(endpoint: string, options: RequestInit = {}): Promise<
     headers,
   });
 
-  if (response.status === 401) {
-    // Handle unauthorized globally
+  if (response.status === 401 && endpoint !== '/auth/login' && token && localStorage.getItem('auth_token') === token) {
     localStorage.removeItem('auth_token');
     window.dispatchEvent(new Event('unauthorized'));
   }
 
   if (!response.ok) {
-    let errData;
-    try {
-      errData = await response.json();
-    } catch {
-      errData = null;
+    const body: unknown = await response.json().catch(() => null);
+    const data = body && typeof body === 'object' && !Array.isArray(body)
+      ? body as Record<string, unknown>
+      : undefined;
+    const detail = data?.detail;
+    let message = typeof data?.error === 'string' ? data.error : '';
+    if (!message && typeof detail === 'string') message = detail;
+    if (!message && Array.isArray(detail)) {
+      const issue = detail.find(item => item && typeof item.msg === 'string');
+      if (issue) {
+        const field = Array.isArray(issue.loc) ? issue.loc.slice(1).join('.') : '';
+        message = field ? `${field}: ${issue.msg}` : issue.msg;
+      }
     }
-    throw new ApiClientError(response.status, errData?.error || response.statusText, errData);
+    throw new ApiClientError(response.status, message || response.statusText || `HTTP ${response.status}`, data);
   }
   return response;
 }
@@ -72,6 +79,7 @@ function parseFileName(disposition: string | null): string | null {
 }
 
 export const api = {
+  stream: (endpoint: string, signal: AbortSignal) => requestRaw(endpoint, { signal, headers: { Accept: "text/event-stream" } }),
   get: <T>(endpoint: string) => request<T>(endpoint),
   post: <T>(endpoint: string, body?: unknown) => request<T>(endpoint, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
   patch: <T>(endpoint: string, body: unknown) => request<T>(endpoint, { method: 'PATCH', body: JSON.stringify(body) }),

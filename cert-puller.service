@@ -1,27 +1,36 @@
 [Unit]
 Description=SSL Certificate Node Agent - Sync and report cert state
-Documentation=man:cert-node-pull(8)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=oneshot
 # 配置文件包含 Bash 数组，不能作为 systemd EnvironmentFile 解析。
 # cert-node-pull.sh 会自行 source /etc/default/cert-node。
 
 ExecStart=/usr/local/bin/cert-node-agent.sh
+Environment=CERT_SYNC_SYSTEMD=1
+RuntimeDirectory=cert-puller
+RuntimeDirectoryPreserve=yes
+ExecStopPost=/bin/bash -c 'if [[ "$$SERVICE_RESULT" == timeout ]]; then : > /run/cert-puller/timed-out; fi'
 
 # 安全加固
 User=root
 NoNewPrivileges=yes
 
-# ProtectHome=yes
+ProtectSystem=strict
 PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=-/etc/ssl/certs/acme -/etc/nginx/ssl /var/log -/var/lib/nginx -/var/cache/nginx
+# nginx -t opens the running service's PID file for writing.
+ReadWritePaths=-/run/nginx.pid -/run/nginx -/run/openresty.pid
+# The signed upgrade can atomically replace its executables and units.
+ReadWritePaths=/usr/local/bin /etc/systemd/system -/var/backups/cert-node-agent
 RestrictSUIDSGID=yes
 
-# 超时保护（simple 模式下 TimeoutStartSec 仅等待进程 ready，实际执行用 TimeoutStopSec 兜底）
-TimeoutStartSec=30
-TimeoutStopSec=10min
+# 单次同步的运行时限
+TimeoutStartSec=25min
+TimeoutStopSec=30s
 
 # 失败时不立即重试（由 timer 处理周期）
 Restart=no

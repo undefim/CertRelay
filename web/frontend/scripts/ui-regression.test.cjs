@@ -8,7 +8,8 @@ const ts = require('typescript');
 // Exercise the actual TypeScript modules without a browser or new test dependencies.
 function loadModule(file, globals = {}, mocks = {}, useMocks = false) {
   const source = fs.readFileSync(path.join(__dirname, '../src', file), 'utf8')
-    .replaceAll("import.meta.env.VITE_USE_MOCKS", JSON.stringify(String(useMocks)));
+    .replaceAll("import.meta.env.VITE_USE_MOCKS", JSON.stringify(String(useMocks)))
+    .replaceAll("import.meta.env.VITE_API_BASE_URL", "undefined");
   const js = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
   }).outputText;
@@ -64,29 +65,81 @@ test('secure clipboard uses async API instead of DOM fallback', async () => {
   assert.equal(copied, 'certificate fingerprint');
 });
 
-test('event stream cannot reconnect after close, including queued retry callbacks', () => {
-  const instances = [];
+test('event stream authenticates in the header and cannot reconnect after close', async () => {
+  const requests = [];
   const retries = [];
-  class EventSource {
-    constructor(url) { this.url = url; instances.push(this); }
-    close() { this.closed = true; }
-  }
-  const { createEventStream } = loadModule('lib/sse.ts', {
-    EventSource,
-    localStorage: { getItem: () => 'token+with/special=' },
-    setTimeout: (fn) => { retries.push(fn); return retries.length; },
+  const localStorage = { getItem: () => 'test-token' };
+  const window = {
+    setTimeout: fn => { retries.push(fn); return retries.length; },
     clearTimeout() {},
-  }, { './api': { API_BASE_URL: '/api' } });
+  };
+  const api = loadModule('lib/api.ts', {
+    localStorage, window,
+    fetch: async (url, options) => {
+      requests.push([url, options]);
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(': keepalive\r\n\r\ndata: {"id":'));
+          controller.enqueue(encoder.encode('"event-1"}\r\n\r\n'));
+          controller.close();
+        },
+      }));
+    },
+  });
+  const { createEventStream } = loadModule('lib/sse.ts', {
+    AbortController, TextDecoderStream, localStorage, window,
+  }, { './api': api });
+  const events = [];
   const stream = createEventStream();
-  assert.ok(instances[0].url.endsWith('token=token%2Bwith%2Fspecial%3D'));
-  const lateError = instances[0].onerror;
-  instances[0].onerror();
+  stream.onMessage(event => events.push(event.id));
+  await new Promise(setImmediate);
+  assert.equal(requests[0][0], '/api/admin/events/stream');
+  assert.equal(requests[0][1].headers.Authorization, 'Bearer test-token');
+  assert.deepEqual(events, ['event-1']);
   assert.equal(retries.length, 1);
   stream.close();
-  retries[0]();
-  lateError();
-  assert.equal(instances.length, 1);
-  assert.equal(retries.length, 1);
+  assert.equal(requests[0][1].signal.aborted, true);
+  await retries[0]();
+  assert.equal(requests.length, 1);
+});
+
+test('API keeps the active session on password and validation errors', async () => {
+  let nextResponse;
+  let loggedOut = 0;
+  const { api } = loadModule('lib/api.ts', {
+    Event,
+    localStorage: { getItem: () => 'test-token', removeItem: () => loggedOut++ },
+    window: { dispatchEvent: () => {} },
+    fetch: async () => nextResponse,
+  });
+  nextResponse = Response.json({ error: 'Invalid credentials' }, { status: 401 });
+  await assert.rejects(api.post('/auth/login', {}), /Invalid credentials/);
+  nextResponse = Response.json({ error: 'Current password is incorrect' }, { status: 400 });
+  await assert.rejects(api.patch('/auth/account', {}), /Current password is incorrect/);
+  nextResponse = Response.json({ detail: [{ loc: ['body', 'domain'], msg: 'Enter a valid domain' }] }, { status: 422 });
+  await assert.rejects(api.post('/admin/domains', {}), /domain: Enter a valid domain/);
+  assert.equal(loggedOut, 0);
+  nextResponse = new Response('', { status: 401 });
+  await assert.rejects(api.get('/admin/overview'), /HTTP 401/);
+  assert.equal(loggedOut, 1);
+});
+
+test('an unauthorized event stream stops reconnecting', async () => {
+  let attempts = 0;
+  const api = loadModule('lib/api.ts', {
+    localStorage: { getItem: () => 'expired', removeItem() {} },
+    window: { dispatchEvent() {} }, Event,
+    fetch: async () => { attempts++; return new Response('', { status: 401 }); },
+  });
+  const { createEventStream } = loadModule('lib/sse.ts', {
+    AbortController, localStorage: { getItem: () => 'expired' },
+    window: { setTimeout: () => assert.fail('unexpected SSE retry'), clearTimeout() {} },
+  }, { './api': api });
+  const stream = createEventStream();
+  await new Promise(setImmediate);
+  stream.close();
+  assert.equal(attempts, 1);
 });
 
 test('mock event subscriptions are removed and cannot attach after unmount', async () => {
@@ -104,4 +157,25 @@ test('mock event subscriptions are removed and cannot attach after unmount', asy
   assert.equal(subscribers.length, 1);
   stream.close();
   assert.equal(subscribers.length, 0);
+});
+
+test('expiry windows match the chart across midnight and exclude inactive or expired certificates', () => {
+  const dates = require('date-fns');
+  const { buildForecast } = loadModule('lib/forecast.ts', {}, { 'date-fns': dates });
+  const now = new Date(2026, 11, 12, 23, 55);
+  const valid = [0, 1, 7, 7, 8, 30, 31, 90, 91].map((day, i) => ({
+    id: String(i), domain: 'domain' + i, enabled: true,
+    expiresAt: dates.addMinutes(dates.addDays(now, day), 1).toISOString(),
+  }));
+  const { ranges, totals, daily } = buildForecast([...valid,
+    { ...valid[0], id: 'disabled', enabled: false },
+    { ...valid[0], id: 'old', expiresAt: dates.subMinutes(now, 1).toISOString() },
+    { ...valid[0], id: 'missing', expiresAt: null },
+    { ...valid[0], id: 'invalid', expiresAt: 'invalid' },
+  ], now.getTime());
+  assert.deepEqual(Array.from(ranges, r => r.count), [4, 2, 2]);
+  assert.equal(daily[7].length, 2);
+  assert.equal(totals[90], 8);
+  for (const r of ranges) assert.equal(valid.filter(c => r.includes(c.id)).length, r.count);
+  assert.equal(buildForecast([], now.getTime()).totals[90], 0);
 });

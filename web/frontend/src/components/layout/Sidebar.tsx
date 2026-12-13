@@ -1,5 +1,16 @@
 import { NavLink } from "react-router-dom";
-import { LayoutDashboard, Globe, Server, ListTree, Activity, Settings, ShieldCheck, Sun, Moon, Languages, LogOut } from "lucide-react";
+import {
+  LayoutGrid,
+  Globe2,
+  Server,
+  Network,
+  ChartSpline,
+  Settings2,
+  Sun,
+  Moon,
+  Languages,
+  LogOut,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "../LocaleProvider";
 import { useTheme } from "../ThemeProvider";
@@ -7,22 +18,22 @@ import { useAuth } from "../AuthProvider";
 import { Button } from "../ui/button";
 
 export const navigation = [
-  { labelKey: "nav.dashboard", href: "/", icon: LayoutDashboard },
-  { labelKey: "nav.domains", href: "/domains", icon: Globe },
+  { labelKey: "nav.dashboard", href: "/", icon: LayoutGrid },
+  { labelKey: "nav.domains", href: "/domains", icon: Globe2 },
   { labelKey: "nav.nodes", href: "/nodes", icon: Server },
-  { labelKey: "nav.dnsChannels", href: "/dns-channels", icon: ListTree },
-  { labelKey: "nav.jobs", href: "/jobs", icon: Activity },
-  { labelKey: "nav.settings", href: "/settings", icon: Settings },
+  { labelKey: "nav.dnsChannels", href: "/dns-channels", icon: Network },
+  { labelKey: "nav.jobs", href: "/jobs", icon: ChartSpline },
+  { labelKey: "nav.settings", href: "/settings", icon: Settings2 },
 ] as const;
 
 export function Brand({ className }: { className?: string }) {
   const { t } = useI18n();
   return (
     <div className={cn("flex items-center gap-2.5 text-[0.95rem] font-semibold tracking-tight", className)}>
-      <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm">
-        <ShieldCheck className="size-[18px]" />
+      <img src="/favicon.svg" width="26" height="26" alt="" />
+      <span className="brand-word" aria-label={t("app.name")}>
+        SSL Sync
       </span>
-      {t("app.name")}
     </div>
   );
 }
@@ -30,26 +41,17 @@ export function Brand({ className }: { className?: string }) {
 export function NavList({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useI18n();
   return (
-    <nav className="flex flex-col gap-0.5">
-      {navigation.map((item) => (
-        <NavLink
-          key={item.href}
-          to={item.href}
-          end={item.href === "/"}
-          onClick={onNavigate}
-          className={({ isActive }) =>
-            cn(
-              "group relative flex h-9 items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors duration-150",
-              "before:absolute before:top-1/2 before:left-0 before:h-4 before:w-[3px] before:-translate-y-1/2 before:rounded-full before:bg-primary before:transition-transform before:duration-200",
-              isActive
-                ? "bg-primary/10 text-primary before:scale-y-100"
-                : "text-muted-foreground before:scale-y-0 hover:bg-muted hover:text-foreground"
-            )
-          }
-        >
-          <item.icon className="size-4 shrink-0" />
-          {t(item.labelKey)}
-        </NavLink>
+    <nav className={onNavigate ? "mobile-nav" : "desktop-nav"}>
+      {navigation.map((item, index) => (
+        <div key={item.href}>
+          {(index === 0 || index === 4) && (
+            <div className="nav-group">{t(index === 0 ? "ui.workspace" : "ui.system")}</div>
+          )}
+          <NavLink to={item.href} end={item.href === "/"} onClick={onNavigate}>
+            <item.icon className="nav-icon" size={18} strokeWidth={1.8} />
+            {t(item.labelKey)}
+          </NavLink>
+        </div>
       ))}
     </nav>
   );
@@ -62,7 +64,7 @@ export function SessionControls() {
   const { logout } = useAuth();
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="session-controls flex items-center gap-1">
       <Button
         variant="ghost"
         size="icon"
@@ -87,21 +89,5 @@ export function SessionControls() {
         {t("topbar.logout")}
       </Button>
     </div>
-  );
-}
-
-export function Sidebar() {
-  return (
-    <aside className="hidden h-full w-60 shrink-0 flex-col border-r border-border bg-card lg:flex">
-      <div className="flex h-16 items-center px-5">
-        <Brand />
-      </div>
-      <div className="flex-1 overflow-y-auto px-3 py-2">
-        <NavList />
-      </div>
-      <div className="border-t border-border p-3">
-        <SessionControls />
-      </div>
-    </aside>
   );
 }

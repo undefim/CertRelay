@@ -9,7 +9,7 @@
 # 权限:     chmod 750 /usr/local/bin/cert-master-sync.sh
 ################################################################################
 
-set -euo pipefail
+set -Eeuo pipefail
 IFS=$'\n\t'
 
 # ── CLI 参数 ──────────────────────────────────────────────────────────────────
@@ -108,6 +108,14 @@ if [[ ${#DOMAINS[@]} -gt 1 ]]; then
 fi
 
 # ── 1. 日志函数 ───────────────────────────────────────────────────────────────
+curl_secret_option() {
+    local option="$1" value="$2"
+    [[ "${value}" != *$'\r'* && "${value}" != *$'\n'* ]] || return 1
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    printf '%s = "%s"\n' "${option}" "${value}"
+}
+
 log() {
     local level="$1"; shift
     local msg="$*"
@@ -138,7 +146,7 @@ send_tg_msg() {
 
     # 自动获取公网 IP
     if [[ -z "${MASTER_PUBLIC_IP:-}" ]]; then
-        MASTER_PUBLIC_IP="$(curl -s -4 --max-time 2 ifconfig.me 2>/dev/null || echo '未知IP')"
+        MASTER_PUBLIC_IP="$(curl -q --connect-timeout 2 -s -4 --max-time 2 ifconfig.me 2>/dev/null || echo '未知IP')"
     fi
     local ip_info="[角色: Master] [IP: ${MASTER_PUBLIC_IP}]"
     if [[ -n "${body}" ]]; then
@@ -154,9 +162,8 @@ send_tg_msg() {
 
     local http_code
     # 全部参数均用 --data-urlencode，避免混用 -d/-–data-urlencode 导致编码不一致引发 HTTP 400
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        --max-time 15 \
-        "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+    http_code=$(curl_secret_option url "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" |
+        curl -q --config - --connect-timeout 10 --max-time 15 -s -o /dev/null -w "%{http_code}" \
         --data-urlencode "chat_id=${TG_CHAT_ID}" \
         --data-urlencode "parse_mode=HTML" \
         --data-urlencode "text=${text}" 2>/dev/null) || true
@@ -191,17 +198,12 @@ push_to_openlist() {
         return 1
     fi
 
-    log "INFO" "上传 → ${remote_url}"
+    log "INFO" "上传 → ${remote_subpath}"
 
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        --max-time 60 \
-        --retry 3 \
-        --retry-delay 5 \
-        --retry-connrefused \
-        -u "${WEBDAV_AUTH}" \
-        -T "${local_file}" \
-        "${remote_url}")
+    http_code=$( { curl_secret_option user "${WEBDAV_AUTH}" && curl_secret_option url "${remote_url}"; } |
+        curl -q --config - --connect-timeout 10 --max-time 60 -sS -o /dev/null -w "%{http_code}" \
+            --retry 3 --retry-max-time 120 --retry-delay 5 --retry-connrefused -T "${local_file}") || return 1
 
     case "${http_code}" in
         200|201|204)
@@ -225,11 +227,11 @@ ensure_webdav_dir() {
     local remote_url="${WEBDAV_URL}/${dir_path}/"
     # WebDAV MKCOL 创建目录，忽略 405(已存在)
     local http_code
-    http_code=$(curl -s -o /dev/null -w "%{http_code}" \
-        --max-time 15 \
-        -u "${WEBDAV_AUTH}" \
-        -X MKCOL "${remote_url}" 2>/dev/null) || true
-    log "INFO" "MKCOL ${remote_url} → HTTP ${http_code}"
+    http_code=$( { curl_secret_option user "${WEBDAV_AUTH}" && curl_secret_option url "${remote_url}"; } |
+        curl -q --config - --connect-timeout 10 --max-time 15 -sS -o /dev/null -w "%{http_code}" \
+            -X MKCOL) || return 1
+    log "INFO" "MKCOL ${dir_path} → HTTP ${http_code}"
+    [[ "${http_code}" == "201" || "${http_code}" == "405" ]]
 }
 
 bootstrap_acme_home() {
@@ -325,23 +327,26 @@ setup_dns_credentials() {
 }
 
 # ── 7. 处理单个域名（申请 → 提取 → 上传）────────────────────────────────────
-process_domain() {
+process_domain() (
     local domain="$1"
     local is_new=0
-    local staging_dir="${STAGING_BASE}/${domain}"
-    install -d -m 700 "${staging_dir}"
+    local staging_dir
+    staging_dir="$(mktemp -d "${STAGING_BASE}/${domain}.XXXXXX")" || return 1
+    trap 'shred -u -- "${staging_dir}/privkey.pem" 2>/dev/null || true; rm -rf -- "${staging_dir}"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
 
     log "INFO" "---- 处理域名: *.${domain} ----"
 
     # 6a-pre. 本地证书有效期预检（剩余 > 7 天则跳过，避免频繁调用 Let's Encrypt）
     local renew_days="${RENEW_DAYS_BEFORE:-7}"
-    # acme.sh 为通配符证书创建的目录名带星号前缀: *.domain_ecc 或 domain_ecc（RSA）
-    # 必须用 glob 扫描，不能直接拼字符串路径
+    # 按 acme.sh 的 ECC 和 RSA 目录名称精确查找。
     local acme_cert=""
     local _f
     for _f in \
-        "${ACME_HOME}/"*".${domain}_ecc/fullchain.cer" \
+        "${ACME_HOME}/*.${domain}_ecc/fullchain.cer" \
         "${ACME_HOME}/${domain}_ecc/fullchain.cer" \
+        "${ACME_HOME}/*.${domain}/fullchain.cer" \
         "${ACME_HOME}/${domain}/fullchain.cer"; do
         [[ -f "${_f}" ]] && { acme_cert="${_f}"; break; }
     done
@@ -399,14 +404,13 @@ process_domain() {
             local err_summary
             err_summary="$(tail -20 "${acme_log}" 2>/dev/null || echo '无法读取日志')"
             notify_domain_tg "🚨 [ERROR] 证书申请失败: ${domain}" \
-                "退出码: ${exit_code}\n日志摘要:\n${err_summary}"
+                "退出码: ${exit_code}"$'\n'"日志摘要:"$'\n'"${err_summary}"
             return 1
         fi
     }
 
     if [[ "${DNS_TEST_ONLY}" == "1" ]]; then
         log "INFO" "[${domain}] ✅ DNS API 实测通过（acme.sh staging）"
-        find "${staging_dir}" -type f -exec shred -u {} \; 2>/dev/null || rm -f "${staging_dir}"/* 2>/dev/null || true
         return 0
     fi
 
@@ -414,25 +418,29 @@ process_domain() {
     local key_file="${staging_dir}/privkey.pem"
     local chain_file="${staging_dir}/fullchain.pem"
 
-    "${acme_bin}" \
-        --install-cert \
-        -d "*.${domain}" \
-        --home "${ACME_HOME}" \
-        --key-file   "${key_file}" \
-        --fullchain-file "${chain_file}" 2>&1 | tee -a "${LOG_FILE}"
+    local acme_dir name suffix
+    for suffix in _ecc ""; do
+        for name in "*.${domain}" "${domain}"; do
+            acme_dir="${ACME_HOME}/${name}${suffix}"
+            if [[ -s "${acme_dir}/${name}.key" && -s "${acme_dir}/fullchain.cer" ]]; then
+                install -m 600 "${acme_dir}/${name}.key" "${key_file}" &&
+                    install -m 644 "${acme_dir}/fullchain.cer" "${chain_file}" || return 1
+                break 2
+            fi
+        done
+    done
 
     if [[ ! -s "${key_file}" ]] || [[ ! -s "${chain_file}" ]]; then
         log "ERROR" "[${domain}] 证书文件提取失败或为空"
         notify_domain_tg "🚨 [ERROR] 证书提取失败: ${domain}" "key 或 fullchain 文件为空"
         return 1
     fi
-    chmod 600 "${key_file}"; chmod 644 "${chain_file}"
 
     # 6c. 私钥与证书一致性校验（兼容 RSA 和 ECC/ECDSA）
     # 注意: openssl pkey 不加 -noout，否则 -noout 会抑制 -pubout 的输出
     local key_pub cert_pub
-    key_pub="$(openssl pkey -pubout -in "${key_file}"    2>/dev/null | sha256sum | awk '{print $1}')"
-    cert_pub="$(openssl x509 -pubkey -noout -in "${chain_file}" 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -pubout -in "${key_file}"    2>/dev/null | sha256sum | awk '{print $1}')" || return 1
+    cert_pub="$(openssl x509 -pubkey -noout -in "${chain_file}" 2>/dev/null | sha256sum | awk '{print $1}')" || return 1
     if [[ -z "${key_pub}" ]] || [[ "${key_pub}" != "${cert_pub}" ]]; then
         log "ERROR" "[${domain}] 私钥与证书公钥不匹配，禁止上传 (key=${key_pub:0:12}... cert=${cert_pub:0:12}...)"
         notify_domain_tg "🚨 [ERROR] 证书一致性校验失败: ${domain}" "私钥与证书公钥不匹配，已中止上传"
@@ -441,31 +449,24 @@ process_domain() {
     log "INFO" "[${domain}] ✅ 私钥与证书一致性校验通过"
 
     local cert_expiry
-    cert_expiry="$(openssl x509 -noout -enddate -in "${chain_file}" | cut -d= -f2)"
+    cert_expiry="$(openssl x509 -noout -enddate -in "${chain_file}" | cut -d= -f2)" || return 1
 
     # 6d. 计算 SHA256（对 fullchain.pem 计算）
     local sha256_file="${staging_dir}/cert.sha256"
     local cert_sha256
-    cert_sha256="$(sha256sum "${chain_file}" | awk '{print $1}')"
-    echo "${cert_sha256}" > "${sha256_file}"
+    cert_sha256="$(sha256sum "${chain_file}" | awk '{print $1}')" || return 1
+    printf '%s\n' "${cert_sha256}" > "${sha256_file}" || return 1
     log "INFO" "[${domain}] SHA256: ${cert_sha256}"
 
     # 6e. 确保 WebDAV 子目录存在，再上传（sha256 最后，防竞态）
-    ensure_webdav_dir "${domain}"
-    local upload_failed=0
-    push_to_openlist "${key_file}"    "${domain}/${domain}.key"    || upload_failed=1
-    push_to_openlist "${chain_file}"  "${domain}/${domain}.cer"    || upload_failed=1
-    push_to_openlist "${sha256_file}" "${domain}/${domain}.sha256" || upload_failed=1
-
-    if [[ ${upload_failed} -eq 1 ]]; then
-        log "ERROR" "[${domain}] 部分文件上传失败"
-        notify_domain_tg "🚨 [ERROR] 上传失败: ${domain}" "WebDAV: ${WEBDAV_URL}/${domain}/"
+    if ! ensure_webdav_dir "${domain}" ||
+        ! push_to_openlist "${chain_file}" "${domain}/${domain}.cer" ||
+        ! push_to_openlist "${key_file}" "${domain}/${domain}.key" ||
+        ! push_to_openlist "${sha256_file}" "${domain}/${domain}.sha256"; then
+        log "ERROR" "[${domain}] 文件上传失败"
+        notify_domain_tg "🚨 [ERROR] 上传失败: ${domain}" "WebDAV: ${domain}/"
         return 1
     fi
-
-    # 6f. 安全擦除暂存文件
-    find "${staging_dir}" -type f -exec shred -u {} \; 2>/dev/null || \
-        rm -f "${staging_dir}"/*.pem "${staging_dir}"/*.sha256 2>/dev/null || true
 
     # 7g. 成功通知
     local notify_title="✅ [SUCCESS] 证书同步: ${domain}"
@@ -479,7 +480,7 @@ process_domain() {
         "到期: ${cert_expiry}
 DNS渠道: ${dns_plugin}
 SHA256: ${cert_sha256}
-上传: ${WEBDAV_URL}/${domain}/
+上传: ${domain}/
 时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 
     log "INFO" "[${domain}] ---- 处理完成 ----"
@@ -488,12 +489,13 @@ SHA256: ${cert_sha256}
     else
         return 0
     fi
-}
+)
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 main() {
-    install -m 640 /dev/null "${LOG_FILE}" 2>/dev/null || true
+    (umask 027; : >> "${LOG_FILE}")
     pre_check
+    install -d -m 700 "${STAGING_BASE}"
 
     local updated_domains=()
     local new_domains=()
@@ -532,7 +534,15 @@ main() {
     [[ ${#failed_domains[@]} -eq 0 ]] || exit 1
 }
 
-trap 'log "ERROR" "脚本意外退出 (line ${LINENO})"; \
-      send_tg_msg "🚨 [FATAL] cert-master-sync 意外退出" "行号: ${LINENO}"' ERR
+on_unexpected_error() {
+    local status="$1" line="$2"
+    trap - ERR
+    if (( BASH_SUBSHELL == 0 )); then
+        log "ERROR" "脚本意外退出 (line ${line}, exit ${status})" >&2 || true
+        send_tg_msg "🚨 [FATAL] [Master] cert-master-sync 意外退出" "行号: ${line}" >&2 || true
+    fi
+    exit "${status}"
+}
+trap 'on_unexpected_error "$?" "$LINENO"' ERR
 
 main "$@"

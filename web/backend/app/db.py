@@ -27,6 +27,7 @@ DEFAULT_SETTINGS = {
     },
     "node": {
         "publicBaseUrl": "",
+        "batchSize": 3,
     },
 }
 
@@ -52,25 +53,29 @@ class Database:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
-    def init(self, admin_username: str = "admin", admin_password: str = "admin") -> None:
+    def init(
+        self, admin_username: str = "admin", admin_password: str = "admin",
+        default_acme_home: str | None = None,
+    ) -> None:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA)
             _migrate_schema(conn)
             existing = conn.execute("SELECT value FROM app_settings WHERE key = 'settings'").fetchone()
+            settings = merged_settings(existing["value"] if existing else None)
+            if default_acme_home and settings["acme"]["acmeHome"] == DEFAULT_SETTINGS["acme"]["acmeHome"]:
+                settings["acme"]["acmeHome"] = default_acme_home
+            serialized = dumps(settings)
             if existing is None:
                 conn.execute(
                     "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)",
-                    ("settings", json.dumps(DEFAULT_SETTINGS), iso_now()),
+                    ("settings", serialized, iso_now()),
                 )
-            else:
-                merged = _merge_defaults(DEFAULT_SETTINGS, loads_object(existing["value"]))
-                serialized = dumps(merged)
-                if serialized != existing["value"]:
-                    conn.execute(
-                        "UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'settings'",
-                        (serialized, iso_now()),
-                    )
+            elif serialized != existing["value"]:
+                conn.execute(
+                    "UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'settings'",
+                    (serialized, iso_now()),
+                )
 
             existing_auth = conn.execute("SELECT value FROM app_settings WHERE key = 'auth'").fetchone()
             if existing_auth is None:
@@ -173,7 +178,14 @@ def _merge_defaults(defaults: dict[str, Any], current: dict[str, Any]) -> dict[s
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
+    _ensure_column(conn, "node_assignments", "rollback_sha256", "TEXT")
+    _ensure_column(conn, "node_assignments", "paused_release", "TEXT")
+    _ensure_column(conn, "node_assignments", "deploy_command_id", "TEXT")
+    _ensure_column(conn, "node_assignments", "backups_json", "TEXT")
+    _ensure_column(conn, "node_assignments", "tls_verified", "INTEGER")
+    _ensure_column(conn, "node_assignments", "tls_checked_at", "TEXT")
     _ensure_column(conn, "nodes", "agent_version", "TEXT")
+    _ensure_column(conn, "nodes", "agent_has_upgrade_key", "INTEGER")
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -188,6 +200,14 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+    bucket TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_login_attempts_expires ON login_attempts(expires_at);
 
 CREATE TABLE IF NOT EXISTS dns_channels (
     id TEXT PRIMARY KEY,
@@ -221,6 +241,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     is_online INTEGER NOT NULL DEFAULT 0,
     last_heartbeat_at TEXT,
     agent_version TEXT,
+    agent_has_upgrade_key INTEGER,
     cert_dir TEXT NOT NULL DEFAULT '/etc/nginx/ssl',
     last_error TEXT,
     token_hash TEXT NOT NULL,
@@ -243,6 +264,26 @@ CREATE TABLE IF NOT EXISTS node_assignments (
     UNIQUE (node_id, domain_id),
     FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE,
     FOREIGN KEY (domain_id) REFERENCES domains(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor TEXT NOT NULL,
+    method TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT,
+    status INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_time ON admin_audit(created_at);
+
+CREATE TABLE IF NOT EXISTS expiry_alerts (
+    domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL,
+    threshold INTEGER NOT NULL,
+    retry_at TEXT,
+    notified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(domain_id, digest, threshold)
 );
 
 CREATE TABLE IF NOT EXISTS node_commands (
@@ -289,6 +330,7 @@ CREATE TABLE IF NOT EXISTS events (
 SCHEMA += """
 CREATE INDEX IF NOT EXISTS idx_jobs_target_created ON jobs(target_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_type ON jobs(status, type);
+CREATE INDEX IF NOT EXISTS idx_commands_job ON node_commands(job_id);
 CREATE INDEX IF NOT EXISTS idx_commands_node_status ON node_commands(node_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_assignments_domain ON node_assignments(domain_id);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);

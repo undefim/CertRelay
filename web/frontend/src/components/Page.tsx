@@ -1,4 +1,6 @@
 import { cn } from "@/lib/utils";
+import { useI18n } from "./LocaleProvider";
+import { Button } from "./ui/button";
 import { Skeleton } from "./ui/skeleton";
 import { TableCell, TableRow } from "./ui/table";
 
@@ -17,13 +19,13 @@ export function Page({
   children: React.ReactNode;
 }) {
   return (
-    <div className={cn("mx-auto w-full max-w-[1360px] space-y-5 px-4 py-5 sm:px-8 sm:py-7", className)}>
+    <div className={cn("mx-auto w-full max-w-[1360px] space-y-6 px-4 py-5 sm:px-8 sm:py-8", className)}>
       <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="min-w-0">
-          <h1 className="text-[1.375rem] leading-tight font-semibold tracking-tight">{title}</h1>
+          <h1 className="text-[1.55rem] leading-tight font-semibold tracking-tight">{title}</h1>
           {description ? <p className="mt-1 text-sm text-muted-foreground">{description}</p> : null}
         </div>
-        {actions ? <div className="flex flex-col gap-2 sm:flex-row sm:items-center">{actions}</div> : null}
+        {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
       </header>
       {children}
     </div>
@@ -69,6 +71,19 @@ export function EmptyState({
       <p className="text-sm font-medium text-foreground">{title}</p>
       {hint ? <p className="max-w-sm text-sm text-muted-foreground">{hint}</p> : null}
       {action ? <div className="mt-2">{action}</div> : null}
+    </div>
+  );
+}
+
+
+export function RefreshWarning({ onRetry, isFetching }: { onRetry: () => void; isFetching: boolean }) {
+  const { t } = useI18n();
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted px-4 py-3 text-sm">
+      <p>{t("common.refreshFailed")}</p>
+      <Button size="sm" variant="outline" disabled={isFetching} onClick={onRetry}>
+        {t("common.retry")}
+      </Button>
     </div>
   );
 }
