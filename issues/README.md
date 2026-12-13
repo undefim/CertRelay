@@ -4,48 +4,18 @@
 
 - 第一轮（#1–#33）：2026-12-02 全项目代码审查，已全部修复，存放在 `done/`。
 - 第二轮（#34–#40）：2026-12-02 修复复核时发现的回归和遗留问题，已全部修复。
-- 第三轮（#41–#46）：2026-12-03 第二轮修复复核时发现的遗留问题，待修复。
+- 第三轮（#41–#46）：2026-12-03 第二轮修复复核时发现的遗留问题，已全部修复。
 
 ## 给修复 Agent 的约定
 
 - 一次只处理一个 issue 文件；完成后把文件头部的 `状态` 改为 `已修复`，加一行 `- 修复提交：<hash>`，再用 `git mv` 把文件移到 `done/`，并更新本页的两张表。
 - 只改 issue 列出的文件及其直接相关的文件；发现新问题时新建 issue 文件（编号从 #47 起），不要顺手扩大改动范围。
-- 涉及同一文件的 issue 不要并行修复（见下方「冲突提示」）。
+- 涉及同一文件的 issue 不要并行修复。
 - 验证方式：后端 `cd web/backend && python -m pytest`（依赖见 `requirements-dev.txt`）；前端 `cd web/frontend && npm run check`；Shell 先 `bash -n <script>` 和 `shellcheck`，再运行 `tests/*.sh`。
-
-## 冲突提示（待修复 issue 中改同一文件的，建议串行）
-
-- `cert-node-pull.sh`：#42 #43 #45（三者都改部署和提交流程，建议同一个 Agent 按 #43 → #42 → #45 的顺序修复）
-- `cert-node-agent.sh`：#42
-- 改动 agent 或 pull 脚本的 issue（#42 #43 #45）合入后，要递增 `AGENT_VERSION` 并重新签名；如果 #44 先合入，还要同时更新提交到仓库的 manifest。
-- `web/backend/app/agent_release.py`：#44
-- `web/backend/app/routers/auth.py`、`docker-compose.yml`：#41
-- `web/frontend/src/pages/NodeDetail.tsx`、`package.json`：#46
-
-建议顺序：#44 先修（以后忘记递增版本会被测试拦下）→ #43 → #42 → #45；#41、#46 与上述 issue 不冲突，可以并行。
 
 ## 待修复
 
-### 🟠 P1 可靠性/数据一致性
-
-| # | 文件 | 范围 | 标题 | 状态 |
-|---|---|---|---|---|
-| 41 | [P1-41.md](P1-41.md) | backend/deploy | 反向代理后登录限流仍会全员共享，且没有账号维度和 IPv6 聚合 | 待修复 |
-| 42 | [P1-42.md](P1-42.md) | node-agent | systemd-run --service-type=exec 在 systemd < 240 上失败，证书停止更新 | 待修复 |
-| 43 | [P1-43.md](P1-43.md) | node-agent | 提交中断后 .deploy-completed.* 目录残留旧私钥且从不清理 | 待修复 |
-
-### 🟡 P2 安全加固 / 工程
-
-| # | 文件 | 范围 | 标题 | 状态 |
-|---|---|---|---|---|
-| 44 | [P2-44.md](P2-44.md) | release/tooling | AGENT_VERSION 是否递增没有自动检查；CRLF 检出会误报 | 待修复 |
-
-### ⚪ P3 小问题/体验
-
-| # | 文件 | 范围 | 标题 | 状态 |
-|---|---|---|---|---|
-| 45 | [P3-45.md](P3-45.md) | node-agent | 逐域名提交后每个域名都会 reload 一次 nginx；CERT_SYNC_CHANGED_DOMAINS 语义变了 | 待修复 |
-| 46 | [P3-46.md](P3-46.md) | frontend | 节点在详情页打开时被删除，后台刷新 404 后仍显示旧数据；前端无测试 | 待修复 |
+暂无。新问题请从 #47 起编号。
 
 ## 已修复（`done/`）
 
@@ -91,3 +61,9 @@
 | 38 | P1 | [P1-38.md](done/P1-38.md) | AGENT_VERSION 未递增，已部署节点收不到后续 agent 修复；工作区还有未提交的脚本改动 | `f50f17d` |
 | 39 | P2 | [P2-39.md](done/P2-39.md) | 旧节点迁移路径不完整（无 WebDAV 回退、http master 无法手动更新、公钥未下发） | `8d9b0e4` |
 | 40 | P3 | [P3-40.md](done/P3-40.md) | 节点同步 15 分钟超时预算偏紧，慢 master 下可能无限回滚 | `c4d4c0b` |
+| 41 | P1 | [P1-41.md](done/P1-41.md) | 反向代理后登录限流仍会全员共享，且没有账号维度和 IPv6 聚合 | `f2d5bd6` |
+| 42 | P1 | [P1-42.md](done/P1-42.md) | systemd-run --service-type=exec 在 systemd < 240 上失败，证书停止更新 | `f2d5bd6`、`b11719a` |
+| 43 | P1 | [P1-43.md](done/P1-43.md) | 提交中断后 .deploy-completed.* 目录残留旧私钥且从不清理 | `f2d5bd6` |
+| 44 | P2 | [P2-44.md](done/P2-44.md) | AGENT_VERSION 是否递增没有自动检查；CRLF 检出会误报 | `f2d5bd6` |
+| 45 | P3 | [P3-45.md](done/P3-45.md) | 逐域名提交后每个域名都会 reload 一次 nginx；CERT_SYNC_CHANGED_DOMAINS 语义变了 | `b11719a` |
+| 46 | P3 | [P3-46.md](done/P3-46.md) | 节点在详情页打开时被删除，后台刷新 404 后仍显示旧数据；前端无测试 | `c06c6ba`、`e27da39` |
