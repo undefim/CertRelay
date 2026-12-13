@@ -52,6 +52,21 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.call_count, 8)
             self.assertEqual(len(self.db.query_all("SELECT * FROM events WHERE type='cert_expiring'")), 7)
 
+    async def test_alerts_raised_without_telegram_are_not_replayed_later(self):
+        from app.scheduler import check_expiry
+        for days in (20, 10, 5):
+            self.db.execute("UPDATE domains SET cert_sha256='current', expires_at=?", (to_iso(utc_now() + timedelta(days=days)),))
+            await check_expiry(self.app)
+        self.assertEqual(len(self.db.query_all("SELECT * FROM events WHERE type='cert_expiring'")), 3)
+        config = {**DEFAULT_SETTINGS, 'telegram': {'botToken': 'test', 'chatId': 'test'}}
+        self.db.execute("UPDATE app_settings SET value=? WHERE key='settings'", (dumps(config),))
+        with patch('app.scheduler.send_telegram_message') as send:
+            await check_expiry(self.app)
+            self.assertEqual(send.call_count, 0)
+            self.db.execute("UPDATE domains SET expires_at=?", (to_iso(utc_now() + timedelta(days=2)),))
+            await check_expiry(self.app)
+            self.assertEqual(send.call_count, 1)
+
     async def test_rollout_view_distinguishes_tls_errors_and_holds(self):
         from app.scheduler import rollout_plan
         self.db.execute("UPDATE node_assignments SET desired_sha256='new', deployed_sha256='new', status='synced', tls_verified=0")

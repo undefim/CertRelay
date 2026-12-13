@@ -82,15 +82,20 @@ async def check_expiry(app) -> None:
     db = app.state.db
     settings = db.query_one("SELECT value FROM app_settings WHERE key='settings'")
     telegram = merged_settings(settings["value"] if settings else None)["telegram"]
+    can_send = bool(telegram["botToken"] and telegram["chatId"])
+    if not can_send:
+        # Without Telegram the dashboard event is the notification. Never replay these later.
+        db.execute("UPDATE expiry_alerts SET notified=1 WHERE notified=0")
     now = utc_now()
     rows = db.query_all("""
-        SELECT id, domain, cert_sha256 AS digest, expires_at, NULL AS node_id FROM domains
+        SELECT id, domain, cert_sha256 AS digest, expires_at, NULL AS node_id, NULL AS node_name FROM domains
         WHERE enabled=1 AND cert_sha256 IS NOT NULL
         UNION ALL
-        SELECT d.id, d.domain, a.deployed_sha256, a.expires_at, a.node_id
-        FROM node_assignments a JOIN domains d ON d.id=a.domain_id
+        SELECT d.id, d.domain, a.deployed_sha256, a.expires_at, a.node_id, n.name
+        FROM node_assignments a JOIN domains d ON d.id=a.domain_id JOIN nodes n ON n.id=a.node_id
         WHERE d.enabled=1 AND a.deployed_sha256 IS NOT NULL AND a.deployed_sha256 <> d.cert_sha256
     """)
+    alerts = {(r["domain_id"], r["digest"], r["threshold"]): r for r in db.query_all("SELECT * FROM expiry_alerts")}
     for row in rows:
         expiry = parse_iso(row["expires_at"])
         if expiry is None:
@@ -101,17 +106,18 @@ async def check_expiry(app) -> None:
             continue
         scope = row["node_id"] or ""
         key = (row["id"], f"{scope}:{row['digest']}", threshold)
-        prior = db.query_one("SELECT * FROM expiry_alerts WHERE domain_id=? AND digest=? AND threshold=?", key)
+        prior = alerts.get(key)
         if prior and (prior["notified"] or (parse_iso(prior["retry_at"]) or now) > now):
             continue
         label = "已过期" if days <= 0 else f"将在 {days} 天内到期"
-        name = row["domain"] + (f" · 节点 {scope}" if scope else "")
+        name = row["domain"] + (f"（节点 {row['node_name'] or scope}）" if scope else "")
         message = f"{name} 的证书{label}（{to_iso(expiry)}）"
         if not prior:
             app.state.event_hub.publish("cert_expiring", "error" if threshold <= 3 else "warning",
                                         message, {"domainId": row["id"], "nodeId": scope, "threshold": threshold})
-            db.execute("INSERT OR IGNORE INTO expiry_alerts(domain_id,digest,threshold) VALUES(?,?,?)", key)
-        if not telegram["botToken"] or not telegram["chatId"]:
+            db.execute("INSERT OR IGNORE INTO expiry_alerts(domain_id,digest,threshold,notified) VALUES(?,?,?,?)",
+                       (*key, 0 if can_send else 1))
+        if not can_send:
             continue
         try:
             await asyncio.to_thread(send_telegram_message, telegram["botToken"], telegram["chatId"], message)
