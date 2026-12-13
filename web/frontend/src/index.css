@@ -300,7 +300,8 @@
 .ledger-foot { border-top:1px solid hsl(var(--border)); }
 .ledger-item { border-top:1px solid hsl(var(--border)/.75); }
 .ledger-item:first-child { border-top:0; }
-.ledger-item[data-picked] { animation:row-flash 1.8s ease-out; }
+.ledger-item { position:relative; }
+.row-flash { position:absolute; inset:0; pointer-events:none; animation:row-flash 1.8s ease-out forwards; }
 @keyframes row-flash { 0%,35% { background:hsl(var(--primary)/.09); } 100% { background:transparent; } }
 .ledger-body { max-height:56dvh; overflow:auto; }
 .ledger-button { min-height:54px; width:100%; font-size:14px; transition:background .15s; }

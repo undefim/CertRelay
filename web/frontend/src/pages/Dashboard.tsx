@@ -322,8 +322,9 @@ export function Dashboard() {
                 className="ledger-item"
                 data-cert={cert.id}
                 data-tone={tone}
-                data-picked={picked?.id === cert.id ? picked.at : undefined}
               >
+                {/* Keyed by pick count so picking the same row again replays the highlight. */}
+                {picked?.id === cert.id && <span key={picked.at} className="row-flash" aria-hidden="true" />}
                 <button
                   className="ledger-row ledger-button"
                   aria-expanded={open}
